@@ -50,12 +50,18 @@ import { registerAllApps } from "./apps";
 // out of `syd1` took 0.82–1.41s.
 //
 // What actually sets the floor is the search tools, measured against
-// production: `search_docs` 4.2–5.0s, `search_aer_performance` 4.5s. And
-// `search_graph`, which is the reason this is 90 and not 60: with Aura
-// unreachable its managed-transaction retries spend 30–63s before returning
-// a clean "No routing servers available", and capping under that would
-// replace a diagnosis with an opaque platform timeout — strictly worse than
-// the 30 seconds it saves.
+// production: `search_docs` 4.2–5.0s, `search_aer_performance` 4.5s,
+// `search_graph` 3.2–4.8s. Nothing healthy here takes five seconds.
+//
+// 90 rather than 60 because of how `search_graph` *fails*. Measured during an
+// Aura outage (since resolved): with the instance unreachable, the driver's
+// managed-transaction retries spend 30–63s before returning a clean "No
+// routing servers available. Known routing table: routers=[], readers=[],
+// writers=[]" — which is the error that tells you Aura is down rather than
+// that this app is broken. A cap under that replaces the diagnosis with an
+// opaque `Task timed out`, and the next outage is the moment you need it. The
+// 30 seconds it would save are not worth that; this is a backstop against
+// hangs, not a latency budget.
 //
 // 90s is ~18x the slowest healthy path and still cuts any hang to 30% of what
 // it used to cost. Re-measure before tightening it; the number is only as good
