@@ -25,6 +25,43 @@ import { registerAllApps } from "./apps";
 // visible from the code, which this repo generally dislikes (see
 // `anthropicByok`), and this comment is the compensation: if AER fetches start
 // timing out, check that setting first.
+// ---------------------------------------------------------------------------
+// `maxDuration`, sized from measurement rather than from caution
+// ---------------------------------------------------------------------------
+// There was no cap here, so anything that hung got the platform's full 300
+// seconds. The reason one was not set is that `submit_schedule` fetches AER
+// workbooks from inside the deployment and the worst case looked unbounded —
+// `fetchFollowingRedirects` caps each hop at 60s of silence and allows five
+// redirects, which is a 360-second structural bound that no `maxDuration`
+// could honour anyway.
+//
+// Measured instead, from a `syd1` sandbox (the only region `aer.gov.au`
+// serves) against the Q4 2023-24 release:
+//
+//   Schedule 2  1,040,321 bytes   0.156s   0 redirects
+//   Schedule 3  1,354,398 bytes   0.168s   0 redirects   <- the largest
+//   Schedule 4    845,081 bytes   0.164s   0 redirects
+//
+// So the leg this cap was being held hostage to is the *fastest* thing on the
+// route. "Multi-megabyte workbooks on a slow government host" is wrong twice
+// over: the largest schedule is 1.35 MB and the host serves it in under a
+// fifth of a second, with no redirect to re-validate. The upload half of
+// `downloadToBlob` is the slower one and still small — the same 1.35 MB back
+// out of `syd1` took 0.82–1.41s.
+//
+// What actually sets the floor is the search tools, measured against
+// production: `search_docs` 4.2–5.0s, `search_aer_performance` 4.5s. And
+// `search_graph`, which is the reason this is 90 and not 60: with Aura
+// unreachable its managed-transaction retries spend 30–63s before returning
+// a clean "No routing servers available", and capping under that would
+// replace a diagnosis with an opaque platform timeout — strictly worse than
+// the 30 seconds it saves.
+//
+// 90s is ~18x the slowest healthy path and still cuts any hang to 30% of what
+// it used to cost. Re-measure before tightening it; the number is only as good
+// as the slowest tool, and the tool that set it was the one nobody expected.
+export const maxDuration = 90;
+
 const baseHandler = createMcpHandler((server) => {
   registerAllTools(server);
   registerAllPrompts(server);
