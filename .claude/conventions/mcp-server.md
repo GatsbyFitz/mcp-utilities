@@ -10,6 +10,20 @@ MCP prompts (user-triggered templates, distinct from model-invoked tools) mirror
 
 MCP resources follow the same shape again: each file under [app/mcp/resources/](../../app/mcp/resources/) exports a single `registerXResource(server)`, wired through `registerAllResources` in [app/mcp/resources/index.ts](../../app/mcp/resources/index.ts), called alongside the tools and prompts registration in `route.ts`.
 
+## `subscriptions/listen` is refused, and that was the hosting bill
+
+`McpServer` advertises `listChanged: true` as soon as anything is registered, which invites a modern-era client to open a `subscriptions/listen` stream. The SDK serves one by holding an SSE stream open with periodic keepalives and tearing it down only when the client disconnects — and on a serverless function nothing disconnects first, so the stream runs to the platform wall clock and the invocation is killed at 300 seconds.
+
+Measured over 24 hours before the fix: **707 log records on this deployment, 100% errors, every one `Task timed out after 300 seconds` on POST /mcp**, and no other request path logging at all — about **59 function-hours a day**. Fluid bills provisioned memory on the wall-clock time an instance is alive rather than on CPU, so a handful of idle subscribers reads on the invoice exactly like heavy traffic. Ordinary calls were never involved: `initialize` 0.57s, `tools/list` 1.4s, `tools/call` 0.75s, `GET /mcp` 405.
+
+**And the streams delivered nothing.** Registration happens once per invocation inside `createMcpHandler` and nothing here ever adds or removes a tool, prompt or resource at runtime, so there is no `listChanged` event to send. Each one was a 300-second no-op.
+
+[app/mcp/route.ts](../../app/mcp/route.ts) closes them immediately instead, with the spec's own graceful-close result (`resultType: "complete"`) rather than an error — a client told its subscription *failed* may retry hard, while one told it *completed* is reading the documented end-of-stream signal. Measured warm: **~30 ms**, against 300,000 ms.
+
+It has to be done in the route. The SDK has a `maxSubscriptions` option, but `mcp-handler` builds the SDK handler with a hard-coded `{ legacy: "stateless", onerror }` and forwards only `ServerOptions`. Dropping `listChanged` from the advertised capabilities does not help either: a well-formed `subscriptions/listen` is served whatever the honoured filter set resolves to — a deployed probe stayed open past 40s emitting keepalives on an empty `notifications: {}` acknowledgement.
+
+Two things worth keeping from the diagnosis. A log that is **100% errors** does not mean the service is down — it meant every *completing* request was invisible because only the killed ones logged. And `x-vercel-id` remains the only honest region signal: the runtime log's `region=` field reports the ingress edge.
+
 ## MCP Apps (interactive UI)
 
 `display_process` pairs a tool with an HTML resource: the resource handler server-side `fetch`es a rendered Next.js page (`/process`) and returns its HTML with a CSP allowlist. This is why [baseUrl.ts](../../baseUrl.ts) exists and why it is also set as Next's `assetPrefix` — the iframe loads assets from an absolute origin. `BASE_URL` overrides it; otherwise it derives from `VERCEL_*` env vars. Bump the version in `resourceUri` when changing the UI, since hosts cache resources by URI.

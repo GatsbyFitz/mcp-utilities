@@ -34,13 +34,21 @@ function createDriver(): Driver {
 // Built on first query, not at import time: this module is pulled into the
 // workflow step route, and a config error thrown during module evaluation
 // takes down every step in the route, not just the graph ones.
+//
+// Cached in production too, and the earlier `NODE_ENV !== "production"` guard
+// on that cache was a leak rather than a precaution. A driver owns a
+// connection pool and its reaper timer and is meant to outlive a request; a
+// serverless instance is warm across invocations, so skipping the cache built
+// a fresh pool per `search_graph` call and abandoned the previous one —
+// `driver.close()` is never called anywhere — accumulating pools inside one
+// live instance until Aura's connection limit trips. Dev hot-reload is the
+// *same* hazard (every save stacks another driver), which is what the
+// `globalThis` guard is for; nothing about it is dev-only.
 export function getGraphDriver(): Driver {
   const existing = globalForNeo4j.neo4jDriver;
   if (existing) return existing;
   const driver = createDriver();
-  if (process.env.NODE_ENV !== "production") {
-    globalForNeo4j.neo4jDriver = driver;
-  }
+  globalForNeo4j.neo4jDriver = driver;
   return driver;
 }
 
