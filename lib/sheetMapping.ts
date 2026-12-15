@@ -564,11 +564,28 @@ export function sheetLevelDimensions(
     }
   }
 
+  // A named cell wins, but only once it says something. `inferMappings` named
+  // one cell — "Gas - Large Customers" — as *both* `fuelCell` and
+  // `customerTypeCell`, and because `sheetDim` returns any non-empty text, the
+  // `??` never fell through: the title-block fallback added for exactly this
+  // failure was unreachable on every sheet of the workbook that motivated it.
+  // So a named cell has to canonicalise to count, the way `statedJurisdiction`
+  // already requires of the cell it reads. Its text is still kept as the raw
+  // when nothing better resolves, because a wrong fold can only ever be
+  // recomputed from the string the workbook used.
+  const stated = <T,>(
+    ref: string | undefined,
+    canonical: (raw: string | null) => T | null,
+  ): string | null => {
+    const named = sheetDim(ref);
+    if (named !== null && canonical(named) !== null) return named;
+    return statedAbove(canonical) ?? named;
+  };
+
   return {
     jurisdiction: sheetDim(mapping.sheetDimensions?.jurisdiction) ?? statedJurisdiction(),
-    fuel: sheetDim(mapping.sheetDimensions?.fuel) ?? statedAbove(canonicalFuel),
-    customerType:
-      sheetDim(mapping.sheetDimensions?.customerType) ?? statedAbove(canonicalCustomerType),
+    fuel: stated(mapping.sheetDimensions?.fuel, canonicalFuel),
+    customerType: stated(mapping.sheetDimensions?.customerType, canonicalCustomerType),
     titleLabels,
   };
 }
