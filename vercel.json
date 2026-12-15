@@ -1,0 +1,23 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "functions": {
+    "app/api/auth/[...nextauth]/route.ts": { "maxDuration": 60 },
+    "app/api/upload/token/route.ts": { "maxDuration": 60 },
+    "app/api/ingestSchedule/token/route.ts": { "maxDuration": 60 },
+    "app/api/cancelRun/route.ts": { "maxDuration": 60 },
+    "app/api/complianceActions/route.ts": { "maxDuration": 60 },
+    "app/api/deleteDocument/route.ts": { "maxDuration": 60 },
+    "app/api/documentFigures/route.ts": { "maxDuration": 60 },
+    "app/api/returnKnowledgeBase/route.ts": { "maxDuration": 60 },
+    "app/api/aerSummary/route.ts": { "maxDuration": 60 },
+    "app/api/upload/route.ts": { "maxDuration": 60 },
+    "app/api/retryUpload/route.ts": { "maxDuration": 60 },
+    "app/api/incompleteIngestions/route.ts": { "maxDuration": 60 },
+    "app/api/indexReference/route.ts": { "maxDuration": 60 },
+    "app/api/documentRequests/route.ts": { "maxDuration": 120 },
+    "app/api/ingestSchedule/route.ts": { "maxDuration": 120 },
+    "app/api/scheduleRequests/route.ts": { "maxDuration": 120 },
+    "app/api/graph/route.ts": { "maxDuration": 120 },
+    "app/api/uploadStatus/route.ts": { "maxDuration": 120 }
+  }
+}
