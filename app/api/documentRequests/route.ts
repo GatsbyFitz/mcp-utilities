@@ -3,7 +3,12 @@ import { getToken } from "next-auth/jwt";
 import { start } from "workflow/api";
 import { sql } from "@/lib/db";
 import { normalizeName } from "@/lib/upload";
-import { DocumentFetchError, downloadPdfToBlob, fileNameFromUrl } from "@/lib/fetchDocument";
+import {
+  describeFetchFailure,
+  downloadPdfToBlob,
+  fileNameFromUrl,
+  isFetchRefusal,
+} from "@/lib/fetchDocument";
 import {
   isMissingTable,
   MISSING_TABLE_MESSAGE,
@@ -137,24 +142,36 @@ export async function POST(req: NextRequest) {
     try {
       uploaded = await downloadPdfToBlob(target, name);
     } catch (error) {
-      // A refusal names what was wrong with the source and is safe to show;
-      // anything else is logged and reported generically.
-      const detail =
-        error instanceof DocumentFetchError ? error.message : "Could not fetch the document";
+      // `describeFetchFailure` rather than a ternary on `instanceof`, because
+      // a refusal here is often wrapped: a document over the size cap reaches
+      // this line as a Blob error carrying the real one as `cause`, and the
+      // ternary stored "Could not fetch the document" for it. That is not
+      // hypothetical — the queue holds a row from 2026-09-16 reading exactly
+      // that, and three months later there is no way to tell whether it was a
+      // 403, a hop timeout or the cap, because the one copy of the reason was
+      // overwritten by a sentence that fits every cause equally.
+      const detail = describeFetchFailure(error);
       // Both branches log. Only the second did, and the asymmetry cost real
-      // time: two approvals failed with `Source returned 403 Forbidden`, which
-      // went to `status_detail` and nowhere else, so the deployment's logs held
-      // no `[documentRequests]` line at all — making "the route was never hit",
-      // "the fetch failed" and "it is still running" indistinguishable from
-      // outside. A DocumentFetchError is the *expected* failure here, and the
-      // expected failure is the one worth being able to see.
-      if (error instanceof DocumentFetchError) {
+      // time: a refusal went to `status_detail` and nowhere else, so the
+      // deployment's logs held no `[documentRequests]` line at all — making
+      // "the route was never hit", "the fetch failed" and "it is still
+      // running" indistinguishable from outside. A refusal is the *expected*
+      // failure here, and the expected failure is the one worth being able to
+      // see.
+      if (isFetchRefusal(error)) {
         console.warn(`[documentRequests] fetch refused for ${id} (${target}): ${detail}`);
       } else {
         console.error("[documentRequests] fetch failed:", error);
       }
+      // `resolved_at` on the failure too. Without it a failed row renders as
+      // "not yet resolved", so the queue shows it as still open when nothing
+      // is going to pick it up again and a reader cannot tell *when* it broke.
+      // `resolveScheduleRequest` has always done this for the sibling table;
+      // this is the one that drifted.
       await sql`
-        UPDATE document_requests SET status = 'failed', status_detail = ${detail} WHERE id = ${id}
+        UPDATE document_requests
+        SET status = 'failed', status_detail = ${detail}, resolved_at = NOW()
+        WHERE id = ${id}
       `;
       return NextResponse.json({ success: false, error: detail }, { status: 400 });
     }

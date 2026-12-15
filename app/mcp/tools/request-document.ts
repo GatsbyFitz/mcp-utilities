@@ -22,7 +22,13 @@ import {
   isAutoIngestable,
   publisherForUrl,
 } from "@/lib/publishers";
-import { DocumentFetchError, downloadToBlob, fileNameFromUrl, PDF_KIND } from "@/lib/fetchDocument";
+import {
+  PDF_KIND,
+  describeFetchFailure,
+  downloadToBlob,
+  fileNameFromUrl,
+  isFetchRefusal,
+} from "@/lib/fetchDocument";
 import { MAX_UPLOAD_BYTES, normalizeName } from "@/lib/upload";
 import { MARKDOWN_MODEL, maxInlinePdfBytes } from "@/lib/models";
 import { ingestPdf } from "@/app/api/upload/workflow";
@@ -300,13 +306,14 @@ export function registerRequestDocumentTool(server: McpServer): void {
             try {
               uploaded = await downloadToBlob(url, fileName, PDF_KIND, ceiling);
             } catch (error) {
-              const detail =
-                error instanceof DocumentFetchError
-                  ? error.message
-                  : error instanceof Error
-                    ? error.message
-                    : String(error);
-              if (!(error instanceof DocumentFetchError)) {
+              // Through the shared helper, not `error.message`. Two reasons,
+              // and the second is the one this file has to answer for: a
+              // wrapped refusal (the size cap, via `put`) would otherwise be
+              // described as an internal failure; and this string lands in a
+              // column `ingestion_status` serves to *unauthenticated* callers,
+              // so an arbitrary message must not go into it verbatim.
+              const detail = describeFetchFailure(error);
+              if (!isFetchRefusal(error)) {
                 console.error("[request_document] auto-ingest fetch failed:", error);
               }
 
