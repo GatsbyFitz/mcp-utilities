@@ -202,3 +202,48 @@ export function isMissingSourceUrlColumn(error: unknown): boolean {
 /** Names the file to run. Keep it a path someone can act on directly. */
 export const MISSING_SOURCE_URL_MESSAGE =
   "The uploads.source_url column does not exist yet — run db/uploads_source_url.sql against the database.";
+
+// ---------------------------------------------------------------------------
+// What an unattended ingest may do to a request a human is still holding
+// ---------------------------------------------------------------------------
+// `request_document` with `autoIngest` can arrive at a title that already has a
+// pending row. The first version let it through and resolved that row:
+// `status = 'approved'`, `resolved_at = NOW()`, `status_detail = NULL` and
+// `source_url` rewritten to the caller's URL. So a model could mark a human's
+// review item as approved, and repoint it at a *different* document, with
+// nothing recording that it had ever pointed somewhere else — the failure this
+// repository cares about most, wrong under a correct-looking label.
+//
+// The URL is what separates the three cases, and only the third is destructive:
+//
+//   "resolve" — the pending row names the same URL. The human asked for this
+//               exact document and it is now being ingested, so resolving the
+//               row is the true statement. Nothing is overwritten.
+//   "fill"    — the pending row names no URL at all (a request by title). Null
+//               held no information, so recording where the document came from
+//               adds provenance rather than replacing any.
+//   "refuse"  — the pending row names a different URL. Two documents are in
+//               play under one title. Leave the row exactly as it is; the
+//               queue is where a human decides which one was meant.
+//
+// Pure, and separated from the tool body on purpose: the control flow in
+// `request-document.ts` is unreachable from an offline check, and this decision
+// is the part of it worth pinning.
+export type PendingDuplicateAction = "resolve" | "fill" | "refuse";
+
+export function pendingDuplicateAction(
+  existingUrl: string | null,
+  incomingUrl: string
+): PendingDuplicateAction {
+  if (existingUrl === null || existingUrl.trim() === "") return "fill";
+
+  const existing = normalizeSourceUrl(existingUrl);
+  const incoming = normalizeSourceUrl(incomingUrl);
+
+  // An unparseable stored URL is not a match and must not be treated as an
+  // empty one: it is a string someone wrote down, and overwriting it would
+  // destroy the only record of what they asked for.
+  if (existing === null || incoming === null) return "refuse";
+
+  return existing === incoming ? "resolve" : "refuse";
+}

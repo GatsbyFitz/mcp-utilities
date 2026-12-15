@@ -2,9 +2,11 @@ import type { McpServer } from "@modelcontextprotocol/server";
 import * as z from "zod/v4";
 import { sql } from "@/lib/db";
 import {
+  isMissingSourceUrlColumn,
   isMissingTable,
   matchIndexedDocuments,
   MAX_TITLE_LENGTH,
+  MISSING_SOURCE_URL_MESSAGE,
   MISSING_TABLE_MESSAGE,
   normalizeTitle,
   type DocumentRequestStatus,
@@ -71,6 +73,11 @@ interface UploadRow {
   chunks: string | number;
   uploaded_at: string | Date;
   blob_url: string | null;
+  /**
+   * Optional because the column ships as db/uploads_source_url.sql and may not
+   * have been run — the query below asks for it inside a try/catch and falls
+   * back to the four columns that have always existed.
+   */
   source_url?: string | null;
 }
 
@@ -92,6 +99,8 @@ interface DocumentReport {
   processes: number;
   uploadedAt: string;
   blobUrl: string | null;
+  /** Where the server fetched it, for an auto-ingest. Null for a browser upload. */
+  sourceUrl: string | null;
   verdict: IngestionVerdict;
   because: string;
 }
@@ -142,7 +151,18 @@ export function registerIngestionStatusTool(server: McpServer) {
         // all of them. The figure and process counts come from one pass over
         // the vector index rather than from a stored count; see lib/figureCounts.
         const [uploadRows, counts] = await Promise.all([
-          sql`SELECT name, chunks, uploaded_at, blob_url FROM uploads`,
+          // `source_url` is asked for and degraded rather than assumed: it is
+          // the one column here created by hand (db/uploads_source_url.sql),
+          // and it was previously declared on `UploadRow` but never selected —
+          // so provenance read as absent on every document whether the
+          // migration had run or not.
+          sql`SELECT name, chunks, uploaded_at, blob_url, source_url FROM uploads`.catch(
+            (error: unknown) => {
+              if (!isMissingSourceUrlColumn(error)) throw error;
+              console.warn(`[ingestion_status] ${MISSING_SOURCE_URL_MESSAGE}`);
+              return sql`SELECT name, chunks, uploaded_at, blob_url FROM uploads`;
+            }
+          ),
           countsByDocument().catch((error) => {
             // A failed index scan must not cost the request's status, which is
             // the half of the answer that comes from Postgres.
@@ -215,6 +235,7 @@ export function registerIngestionStatusTool(server: McpServer) {
             processes: counts?.processes.get(name) ?? 0,
             uploadedAt: iso(row.uploaded_at)!,
             blobUrl: row.blob_url,
+            sourceUrl: row.source_url ?? null,
             verdict,
             because,
           };
@@ -378,6 +399,7 @@ function render(
     lines.push(
       `${doc.fileName} — ${doc.verdict}: ${doc.because}.`,
       `  ${doc.chunks} chunks, ${doc.figures} figures, ${doc.processes} processes, ingested ${doc.uploadedAt}` +
+        (doc.sourceUrl ? `\n  fetched from ${doc.sourceUrl}` : "") +
         (doc.blobUrl ? `\n  ${doc.blobUrl}` : "")
     );
   }

@@ -29,6 +29,13 @@
  *      cause equally is the same as having stored nothing. A row from
  *      2026-09-16 reading "Could not fetch the document" is what this section
  *      was written from.
+ *   5. **An unattended ingest cannot overwrite a human's pending request.** It
+ *      could: the duplicate branch resolved that row and repointed its
+ *      `source_url` at the caller's URL, so a model could approve a review item
+ *      and silently change which document it was for. The decision now lives in
+ *      `pendingDuplicateAction` precisely so a pure check can reach it — the
+ *      rest of that branch is control flow in the tool body, which this file
+ *      cannot see.
  */
 import {
   AUTO_INGEST_HOSTS,
@@ -36,7 +43,11 @@ import {
   isAutoIngestable,
   publisherForUrl,
 } from "@/lib/publishers";
-import { matchIngestedUrl, normalizeSourceUrl } from "@/lib/documentRequests";
+import {
+  matchIngestedUrl,
+  normalizeSourceUrl,
+  pendingDuplicateAction,
+} from "@/lib/documentRequests";
 import { MARKDOWN_MODEL, maxInlinePdfBytes } from "@/lib/models";
 import { MAX_UPLOAD_BYTES } from "@/lib/upload";
 import { ingestionVerdict } from "@/lib/ingestSteps";
@@ -296,6 +307,57 @@ check(
 check(
   "a non-Error is described rather than thrown on",
   describeFetchFailure("something went wrong").includes("something went wrong")
+);
+
+// ---------------------------------------------------------------------------
+// 5. An unattended ingest cannot overwrite a human's pending request
+// ---------------------------------------------------------------------------
+console.log("\nWhat may an auto-ingest do to a pending row?");
+
+const AER_PDF = "https://www.aer.gov.au/system/files/2026-08/draft.pdf";
+
+check(
+  "the same URL resolves the row",
+  pendingDuplicateAction(AER_PDF, AER_PDF) === "resolve",
+  "the human asked for this exact document and it is now being ingested"
+);
+check(
+  "the same URL through a query string and trailing slash still resolves",
+  pendingDuplicateAction(AER_PDF + "?utm_source=x", AER_PDF + "/") === "resolve",
+  "normalizeSourceUrl is what decides identity here, not string equality"
+);
+check(
+  "a row with no URL is filled",
+  pendingDuplicateAction(null, AER_PDF) === "fill",
+  "null held no information, so provenance is added rather than replaced"
+);
+check("an empty-string URL is filled", pendingDuplicateAction("   ", AER_PDF) === "fill");
+check(
+  "a DIFFERENT URL is refused",
+  pendingDuplicateAction(
+    "https://www.aer.gov.au/system/files/2025-11/consultation.pdf",
+    AER_PDF
+  ) === "refuse",
+  "two documents under one title is a human's decision, and the stored URL stands"
+);
+check(
+  "a different host is refused",
+  pendingDuplicateAction("https://example.com/draft.pdf", AER_PDF) === "refuse"
+);
+check(
+  "an unparseable stored URL is refused, not treated as empty",
+  pendingDuplicateAction("not a url at all", AER_PDF) === "refuse",
+  "it is still a string someone wrote down; overwriting it would destroy it"
+);
+check(
+  "an unparseable incoming URL is refused",
+  pendingDuplicateAction(AER_PDF, "not a url at all") === "refuse"
+);
+check(
+  "the decision never returns anything but the three it documents",
+  ["resolve", "fill", "refuse"].includes(pendingDuplicateAction(AER_PDF, AER_PDF)) &&
+    ["resolve", "fill", "refuse"].includes(pendingDuplicateAction(null, AER_PDF)) &&
+    ["resolve", "fill", "refuse"].includes(pendingDuplicateAction("x", AER_PDF))
 );
 
 console.log(
