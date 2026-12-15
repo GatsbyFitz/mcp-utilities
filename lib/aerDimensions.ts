@@ -342,6 +342,52 @@ export function canonicalJurisdiction(raw: string | null): Jurisdiction | null {
   return null;
 }
 
+
+/**
+ * One dimension read out of a label that states more than one.
+ *
+ * `Lrg Gas Cust#s & Mkt Contr` states its fuel and its segment in a single
+ * cell — "Gas - Large Customers" — and `inferMappings` named that one cell as
+ * both `fuelCell` and `customerTypeCell`. Matched whole, it is neither: the
+ * lookup was exact, so both canonical columns came back null, all six
+ * `Cust#s & Mkt Contr` sheets wrote one `(retailer, metric, period,
+ * jurisdiction)` key, and 36,068 of 90,968 observations overwrote another.
+ *
+ * So the whole label is tried first — "electricity and gas" is a reading of
+ * *dual* and must not be split into two fuels — and only then its parts, on
+ * separators and then on word boundaries. An aggregate part is skipped, and
+ * the result is used **only when exactly one distinct key** appears:
+ * "Residential and Small Business" names two segments and says nothing about
+ * which one the table is, and a guess there is wrong on every row of it.
+ *
+ * This is still normalisation, not inference. It reads words the closed
+ * vocabulary already holds, in a label the sheet wrote itself, and where it
+ * cannot tell it refuses — a gap is visible where a wrong attribution is not.
+ * It also only ever runs where the exact lookup already returned null, so the
+ * worst it can do is replace a null with a reading of the label; the raw
+ * string is kept either way, which is the only thing a wrong fold can be
+ * recomputed from.
+ */
+function lookupWithinLabel<T extends string>(flat: string, names: Record<string, T>): T | null {
+  const whole = names[flat] ?? names[flat.replace(/\s+/g, "")];
+  if (whole) return whole;
+  const found = new Set<T>();
+  for (const part of flat.split(/[-–—,;:/()&]|\band\b/)) {
+    const phrase = part.replace(/\s+/g, " ").trim();
+    if (!phrase || isAggregateLabel(phrase)) continue;
+    const hit = names[phrase] ?? names[phrase.replace(/\s+/g, "")];
+    if (hit) {
+      found.add(hit);
+      continue;
+    }
+    for (const word of phrase.split(" ")) {
+      const byWord = names[word];
+      if (byWord) found.add(byWord);
+    }
+  }
+  return found.size === 1 ? [...found][0] : null;
+}
+
 /** The canonical fuel, or null when the cell does not name one. */
 export function canonicalFuel(raw: string | null): Fuel | null {
   if (!raw) return null;
@@ -349,7 +395,7 @@ export function canonicalFuel(raw: string | null): Fuel | null {
     .replace(/[\s]*[*†‡]+$/, "")
     .trim();
   if (!flat || isAggregateLabel(flat)) return null;
-  return FUEL_NAMES[flat] ?? null;
+  return lookupWithinLabel(flat, FUEL_NAMES);
 }
 
 /**
@@ -383,7 +429,7 @@ export function canonicalCustomerType(raw: string | null): CustomerType | null {
   if (!raw) return null;
   const flat = flatten(raw).replace(/[\s]*[*†‡]+$/, "").replace(/\s+/g, " ").trim();
   if (!flat || isAggregateLabel(flat)) return null;
-  return CUSTOMER_TYPE_NAMES[flat] ?? CUSTOMER_TYPE_NAMES[flat.replace(/\s+/g, "")] ?? null;
+  return lookupWithinLabel(flat, CUSTOMER_TYPE_NAMES);
 }
 
 /** A retailer name seen in a workbook but not yet mapped to a known brand. */

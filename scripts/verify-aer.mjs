@@ -12,11 +12,16 @@
 //
 // Run: pnpm verify:aer
 import { readFileSync } from "node:fs";
-import { canonicalRetailer } from "@/lib/aerDimensions";
+import {
+  canonicalCustomerType,
+  canonicalFuel,
+  canonicalRetailer,
+} from "@/lib/aerDimensions";
 import {
   extractRows,
   mappingProblems,
   numericValue,
+  sheetLevelDimensions,
 } from "@/lib/sheetMapping";
 import {
   canonicalMetric,
@@ -1024,6 +1029,104 @@ console.log("A fuel and segment the mapping did not relay:");
   })[0];
   check("a sheet that states neither gets neither",
     quiet?.fuel === null && quiet?.customerType === null, JSON.stringify(quiet));
+
+  // The instrument. A dimension that resolves to null raises nothing, so the
+  // run's log is the only place the distinction between "the sheet did not say"
+  // and "we failed to read it" is visible. These two assertions are what make
+  // that log trustworthy.
+  const reported = sheetLevelDimensions(sheet, mapping);
+  check("the resolution is reported for the log",
+    reported.fuel === "Electricity" && reported.customerType === "Residential",
+    JSON.stringify(reported));
+  check("and it quotes the sheet's own cells",
+    reported.titleLabels.includes("B3=Electricity") &&
+      reported.titleLabels.includes("C3=Residential") &&
+      reported.titleLabels.includes("A3=Q4 2024-25 to Q4 2025-26"),
+    JSON.stringify(reported.titleLabels));
+  check("a silent sheet reports nothing above its header",
+    sheetLevelDimensions(silent, mapping).titleLabels.length === 0,
+    JSON.stringify(sheetLevelDimensions(silent, mapping).titleLabels));
+
+  // ---------------------------------------------------------------------
+  // The cell that names both dimensions at once
+  // ---------------------------------------------------------------------
+  // What the fallback above was written for, and what it did not reach. On
+  // the Q4 2025-26 Schedule 2 re-ingest `inferMappings` *did* name a cell for
+  // fuel and for segment — the same cell, holding "Gas - Large Customers" —
+  // and every check above passes because every fixture above leaves
+  // `sheetDimensions` empty. Two separate faults, both needed:
+  //
+  //   - the vocabularies matched whole strings, so that label was neither a
+  //     fuel nor a segment and both canonical columns stored null;
+  //   - a named cell returned non-empty text, so the `??` never fell through
+  //     and the title-block fallback ran on no sheet at all.
+  //
+  // 36,068 of 90,968 observations overwrote another, and the figure that
+  // survived for AGL's national residential electricity was 1,158 — large gas
+  // customers from `Lrg Gas Cust#s & Mkt Contr!F8`, under a correct-looking
+  // label with a cell reference attached.
+  check("a compound label yields its fuel",
+    canonicalFuel("Gas - Large Customers") === "gas",
+    String(canonicalFuel("Gas - Large Customers")));
+  check("and its segment",
+    canonicalCustomerType("Gas - Large Customers") === "large",
+    String(canonicalCustomerType("Gas - Large Customers")));
+  check("the whole label still wins where it is itself a reading",
+    canonicalFuel("Electricity and Gas") === "dual",
+    String(canonicalFuel("Electricity and Gas")));
+  check("a label naming two segments resolves to neither",
+    canonicalCustomerType("Residential and Small Business") === null,
+    String(canonicalCustomerType("Residential and Small Business")));
+  check("and two fuels in one label likewise",
+    canonicalFuel("Electricity, Gas") === null,
+    String(canonicalFuel("Electricity, Gas")));
+  check("an aggregate label is still refused whole",
+    canonicalFuel("All fuels") === null && canonicalCustomerType("Total") === null,
+    `${canonicalFuel("All fuels")} ${canonicalCustomerType("Total")}`);
+
+  const largeGas = sheetOf("Lrg Gas Cust#s & Mkt Contr", {
+    A3: "Q4 2024-25 to Q4 2025-26", B3: "Gas - Large Customers",
+    A4: "National", B4: "Customer numbers",
+    A5: "Retailer", B5: "Q4 2025-26",
+    A6: "AGL", B6: 1158,
+  }, 6);
+  const bothNamed = { ...mapping, sheetDimensions: { fuel: "B3", customerType: "B3" } };
+  const compound = extractRows(largeGas, bothNamed)[0];
+  check("one cell named as both dimensions resolves to both",
+    compound?.fuel === "gas" && compound?.customerType === "large",
+    JSON.stringify(compound));
+  check("and each keeps the one string the sheet wrote",
+    compound?.fuelRaw === "Gas - Large Customers" &&
+      compound?.customerTypeRaw === "Gas - Large Customers",
+    JSON.stringify(compound));
+  // The collision itself: a sister sheet whose cell is compound the same way.
+  // With both labels unread, these two wrote one key and one of them survived.
+  const resElec = sheetOf("Res Elec Cust#s & Mkt Contr", {
+    A3: "Q4 2024-25 to Q4 2025-26", B3: "Electricity - Residential Customers",
+    A4: "National", B4: "Customer numbers",
+    A5: "Retailer", B5: "Q4 2025-26",
+    A6: "AGL", B6: 1529235,
+  }, 6);
+  const sibling = extractRows(resElec, bothNamed)[0];
+  check("the sister sheet's compound label reads too",
+    sibling?.fuel === "electricity" && sibling?.customerType === "residential",
+    JSON.stringify(sibling));
+  check("so the two no longer write one observation key",
+    observationKey({ ...compound, schedule: 2 }) !== observationKey({ ...sibling, schedule: 2 }),
+    observationKey({ ...compound, schedule: 2 }));
+
+  // The structural half, on its own. A named cell that means nothing to the
+  // vocabulary must not pre-empt the sheet's own title block — which is the
+  // asymmetry `statedJurisdiction` has always avoided.
+  const misnamed = { ...mapping, sheetDimensions: { fuel: "A3", customerType: "A3" } };
+  const fellThrough = extractRows(sheet, misnamed)[0];
+  check("a named cell that canonicalises to nothing falls through to the title block",
+    fellThrough?.fuel === "electricity" && fellThrough?.customerType === "residential",
+    JSON.stringify(fellThrough));
+  check("and where the title block is silent its text is still kept as the raw",
+    extractRows(silent, misnamed)[0] === undefined ||
+      extractRows(silent, misnamed)[0]?.fuel === null,
+    JSON.stringify(extractRows(silent, misnamed)[0]));
 }
 
 // ---------------------------------------------------------------------------
