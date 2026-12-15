@@ -17,6 +17,7 @@ import {
   extractRows,
   mappingProblems,
   numericValue,
+  sheetLevelDimensions,
 } from "@/lib/sheetMapping";
 import {
   canonicalMetric,
@@ -1024,6 +1025,23 @@ console.log("A fuel and segment the mapping did not relay:");
   })[0];
   check("a sheet that states neither gets neither",
     quiet?.fuel === null && quiet?.customerType === null, JSON.stringify(quiet));
+
+  // The instrument. A dimension that resolves to null raises nothing, so the
+  // run's log is the only place the distinction between "the sheet did not say"
+  // and "we failed to read it" is visible. These two assertions are what make
+  // that log trustworthy.
+  const reported = sheetLevelDimensions(sheet, mapping);
+  check("the resolution is reported for the log",
+    reported.fuel === "Electricity" && reported.customerType === "Residential",
+    JSON.stringify(reported));
+  check("and it quotes the sheet's own cells",
+    reported.titleLabels.includes("B3=Electricity") &&
+      reported.titleLabels.includes("C3=Residential") &&
+      reported.titleLabels.includes("A3=Q4 2024-25 to Q4 2025-26"),
+    JSON.stringify(reported.titleLabels));
+  check("a silent sheet reports nothing above its header",
+    sheetLevelDimensions(silent, mapping).titleLabels.length === 0,
+    JSON.stringify(sheetLevelDimensions(silent, mapping).titleLabels));
 }
 
 // ---------------------------------------------------------------------------

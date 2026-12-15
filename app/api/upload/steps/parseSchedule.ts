@@ -4,6 +4,7 @@ import * as z from "zod/v4";
 import {
   extractRows,
   mappingProblems,
+  sheetLevelDimensions,
   type SheetLike,
   type SheetMapping,
 } from "@/lib/sheetMapping";
@@ -583,6 +584,21 @@ export async function extractAndStore(
       skipped.push(`${sheetName} (${problems[0]})`);
       continue;
     }
+
+    // What the sheet states above its table, and what each of those resolved
+    // to. Logged per sheet because a dimension that resolves to null raises
+    // nothing: the Q4 2025-26 release lost a third of its observations to six
+    // sheets sharing one key for want of a fuel and a segment, and the only
+    // visible symptom was a collision count. `titleLabels` is the sheet's own
+    // wording, so a missed dimension can be told apart from one the sheet
+    // never stated — without the workbook in hand.
+    const dims = sheetLevelDimensions(sheet, mapping);
+    console.log(
+      `[extractRows] ${sheetName}: sheet-level jurisdiction=${dims.jurisdiction ?? "-"} ` +
+        `fuel=${dims.fuel ?? "-"} segment=${dims.customerType ?? "-"}; ` +
+        `header row ${mapping.metricRow}; above it: ` +
+        (dims.titleLabels.length > 0 ? dims.titleLabels.join(" | ") : "(nothing)")
+    );
 
     const before = observations.length;
 

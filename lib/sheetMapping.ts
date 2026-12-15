@@ -445,17 +445,27 @@ export function mappingProblems(sheet: SheetLike, mapping: SheetMapping): string
 }
 
 /**
- * Every observation the mapping names, read from the sheet.
+ * The dimensions a sheet states once, above its table, rather than per row.
  *
- * Rows below the header until the sheet runs out. A row with no retailer is
- * the end of a block or a spacer, not data; a cell that is not a number is
- * skipped rather than coerced.
+ * Separate from `extractRows` so the resolution is loggable: a dimension that
+ * resolves to null here is not an error anywhere, and the whole class of
+ * failure this function exists for — fuel and segment silently absent, six
+ * sheets sharing one observation key — is invisible unless something reports
+ * what the sheet said and what it was read as. `extractAndStore` logs the
+ * result per sheet for exactly that reason.
+ *
+ * `titleLabels` is what was read, verbatim, so a wrong fold or a missed one
+ * can be diagnosed from a run's log without the workbook in hand.
  */
-export function extractRows(sheet: SheetLike, mapping: SheetMapping): Observation[] {
-  const rows: Observation[] = [];
-  const start = firstDataRow(mapping);
-  const limit = Math.min(sheet.rowCount, start - 1 + MAX_ROWS_PER_SHEET);
-
+export function sheetLevelDimensions(
+  sheet: SheetLike,
+  mapping: SheetMapping
+): {
+  jurisdiction: string | null;
+  fuel: string | null;
+  customerType: string | null;
+  titleLabels: string[];
+} {
   // Stated once above the table, so read once rather than per row.
   const sheetDim = (ref?: string): string | null => {
     if (!ref) return null;
@@ -543,11 +553,44 @@ export function extractRows(sheet: SheetLike, mapping: SheetMapping): Observatio
     }
     return found.size === 1 ? [...found.values()][0] : null;
   };
-  const sheetJurisdiction =
-    sheetDim(mapping.sheetDimensions?.jurisdiction) ?? statedJurisdiction();
-  const sheetFuel = sheetDim(mapping.sheetDimensions?.fuel) ?? statedAbove(canonicalFuel);
-  const sheetCustomerType =
-    sheetDim(mapping.sheetDimensions?.customerType) ?? statedAbove(canonicalCustomerType);
+  const titleLabels: string[] = [];
+  if (mapping.metricRow >= 2) {
+    for (let row = 1; row < mapping.metricRow; row++) {
+      for (let i = 1; i <= TITLE_BLOCK_COLUMNS; i++) {
+        const column = columnLetters(i);
+        const raw = text(sheet.cell(row, column));
+        if (raw) titleLabels.push(`${column}${row}=${raw}`);
+      }
+    }
+  }
+
+  return {
+    jurisdiction: sheetDim(mapping.sheetDimensions?.jurisdiction) ?? statedJurisdiction(),
+    fuel: sheetDim(mapping.sheetDimensions?.fuel) ?? statedAbove(canonicalFuel),
+    customerType:
+      sheetDim(mapping.sheetDimensions?.customerType) ?? statedAbove(canonicalCustomerType),
+    titleLabels,
+  };
+}
+
+
+/**
+ * Every observation the mapping names, read from the sheet.
+ *
+ * Rows below the header until the sheet runs out. A row with no retailer is
+ * the end of a block or a spacer, not data; a cell that is not a number is
+ * skipped rather than coerced.
+ */
+export function extractRows(sheet: SheetLike, mapping: SheetMapping): Observation[] {
+  const rows: Observation[] = [];
+  const start = firstDataRow(mapping);
+  const limit = Math.min(sheet.rowCount, start - 1 + MAX_ROWS_PER_SHEET);
+
+  const {
+    jurisdiction: sheetJurisdiction,
+    fuel: sheetFuel,
+    customerType: sheetCustomerType,
+  } = sheetLevelDimensions(sheet, mapping);
 
   // One lookup per column, not per cell: the period of column F is the same
   // for all three hundred retailers below it.
