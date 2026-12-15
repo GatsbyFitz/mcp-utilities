@@ -16,6 +16,7 @@ import {
   MAX_TITLE_LENGTH,
   MAX_URL_LENGTH,
   normalizeTitle,
+  pendingDuplicateAction,
 } from "@/lib/documentRequests";
 import {
   AUTO_INGEST_HOSTS,
@@ -32,6 +33,14 @@ import {
 import { MAX_UPLOAD_BYTES, normalizeName } from "@/lib/upload";
 import { MARKDOWN_MODEL, maxInlinePdfBytes } from "@/lib/models";
 import { ingestPdf } from "@/app/api/upload/workflow";
+import {
+  attachRun,
+  beginIngestionRun,
+  isConcurrentIngestion,
+  isMissingIngestionRunsTable,
+  MISSING_INGESTION_RUNS_MESSAGE,
+} from "@/lib/ingestionRuns";
+import { del } from "@vercel/blob";
 
 /**
  * `request_document` records a gap in the corpus. By default it deliberately
@@ -255,14 +264,29 @@ export function registerRequestDocumentTool(server: McpServer): void {
           };
         }
 
-        const pending = await sql`
-          SELECT id, title FROM document_requests WHERE status = 'pending'
-        `;
+        const pending = (await sql`
+          SELECT id, title, source_url FROM document_requests WHERE status = 'pending'
+        `) as { id: string; title: string; source_url: string | null }[];
 
         const publisher = url ? publisherForUrl(url) : null;
-        const willIngest = autoIngest === true && url !== null && publisher !== null;
-
         const duplicate = pending.find((row) => normalizeTitle(row.title) === key);
+
+        // What an unattended ingest may do to a row a human is still holding.
+        // The reasoning is with `pendingDuplicateAction`; the short version is
+        // that this used to resolve that row and repoint it at the caller's
+        // URL, so a model could approve a human's review item and silently
+        // change which document it was for. "refuse" falls into the early
+        // return below, which is already the right answer: the queue is where
+        // a human picks between two documents sharing a title.
+        const onDuplicate =
+          duplicate && url ? pendingDuplicateAction(duplicate.source_url, url) : null;
+
+        const willIngest =
+          autoIngest === true &&
+          url !== null &&
+          publisher !== null &&
+          onDuplicate !== "refuse";
+
         if (duplicate && !willIngest) {
           return {
             content: [
@@ -270,7 +294,13 @@ export function registerRequestDocumentTool(server: McpServer): void {
                 type: "text" as const,
                 text:
                   `"${trimmed}" is already in the review queue awaiting approval. ` +
-                  `No second request was created.`,
+                  `No second request was created.` +
+                  (onDuplicate === "refuse"
+                    ? ` It was not auto-ingested either: the queued request names a ` +
+                      `different source URL, so two documents are in play under one ` +
+                      `title. That is for a human to settle — do not retry with ` +
+                      `autoIngest.`
+                    : ""),
               },
             ],
             structuredContent: {
@@ -278,6 +308,7 @@ export function registerRequestDocumentTool(server: McpServer): void {
               reason: "already-requested",
               requestId: duplicate.id,
               title: trimmed,
+              autoIngestRefused: onDuplicate === "refuse",
             },
           };
         }
@@ -320,11 +351,24 @@ export function registerRequestDocumentTool(server: McpServer): void {
               // The gap is still real, so it is still recorded — but as a
               // pending request carrying why the fetch failed, which is both
               // what a reviewer needs and what `ingestion_status` reads back.
+              // The queue cap sits at the bottom of this handler, *after* the
+              // auto-ingest block, so this INSERT was never behind it: a caller
+              // naming a host that answers 403 could grow the pending queue
+              // without bound, one distinct title at a time, and every row would
+              // look like an ordinary unreviewed request. Only the INSERT is
+              // gated — an UPDATE of a row that already exists adds none.
               const failedId = duplicate?.id ?? uuidv4();
+              let recorded = true;
               if (duplicate) {
                 await sql`
                   UPDATE document_requests SET status_detail = ${detail} WHERE id = ${failedId}
                 `;
+              } else if (pending.length >= MAX_PENDING_REQUESTS) {
+                recorded = false;
+                console.warn(
+                  `[request_document] review queue full (${MAX_PENDING_REQUESTS} pending); ` +
+                    `not recording the failed fetch of ${url}`
+                );
               } else {
                 await sql`
                   INSERT INTO document_requests (id, title, reason, source_url, requested_by, status_detail)
@@ -350,14 +394,19 @@ export function registerRequestDocumentTool(server: McpServer): void {
                     type: "text" as const,
                     text:
                       `Could not fetch "${trimmed}" from ${url}: ${detail}. Nothing was ` +
-                      `ingested. The request was logged for human review with that ` +
-                      `failure attached — do not tell the user the document is ` +
-                      `available, and do not retry the same URL.`,
+                      (recorded
+                        ? `ingested. The request was logged for human review with that ` +
+                          `failure attached`
+                        : `ingested, and the review queue is full ` +
+                          `(${MAX_PENDING_REQUESTS} pending), so nothing was recorded ` +
+                          `either`) +
+                      ` — do not tell the user the document is available, and do not ` +
+                      `retry the same URL.`,
                   },
                 ],
                 structuredContent: {
-                  created: true,
-                  requestId: failedId,
+                  created: recorded,
+                  requestId: recorded ? failedId : null,
                   title: trimmed,
                   status: "pending",
                   sourceUrl: url,
@@ -365,6 +414,66 @@ export function registerRequestDocumentTool(server: McpServer): void {
                   detail,
                 },
               };
+            }
+
+            // Claim the document before starting anything, exactly as
+            // POST /api/upload does. Without this the public path had no
+            // concurrency guard at all: `ingestion_runs`' primary key is what
+            // stops two callers naming one document from running two
+            // `ingestPdf` workflows over the same chunk ids, and the row is
+            // also the only handle on a run that dies *during* the parse —
+            // `recordResumePoint` writes one from inside the workflow, which
+            // is too late to help a parse that never banked.
+            try {
+              await beginIngestionRun({
+                fileName: uploaded.fileName,
+                sizeBytes: uploaded.sizeBytes,
+                blob: {
+                  url: uploaded.url,
+                  downloadUrl: uploaded.downloadUrl,
+                  pathname: uploaded.pathname,
+                },
+              });
+            } catch (error) {
+              if (isConcurrentIngestion(error)) {
+                // Lost the race. The blob this call just wrote is orphaned —
+                // each download gets its own uuid-prefixed pathname, so
+                // deleting it cannot touch the live ingestion's copy. Not
+                // awaited, for the reason POST /api/upload gives: cleanup must
+                // never delay the response.
+                void del(uploaded.url).catch((cleanup) =>
+                  console.warn(
+                    `[request_document] could not delete orphaned blob ${uploaded.pathname}:`,
+                    cleanup
+                  )
+                );
+                return {
+                  content: [
+                    {
+                      type: "text" as const,
+                      text:
+                        `"${uploaded.fileName}" is already being ingested by another ` +
+                        `run, so this call started nothing. Call ingestion_status with ` +
+                        `that file name to see how the run in flight is doing.`,
+                    },
+                  ],
+                  structuredContent: {
+                    created: false,
+                    reason: "already-ingesting",
+                    title: trimmed,
+                    sourceUrl: url,
+                    fileName: uploaded.fileName,
+                  },
+                };
+              }
+              if (isMissingIngestionRunsTable(error)) {
+                // Ingestion predates this table and still works without it; it
+                // just cannot be recovered or deduplicated. Say so once, in the
+                // log, rather than refusing a document that is already fetched.
+                console.warn(`[request_document] ${MISSING_INGESTION_RUNS_MESSAGE}`);
+              } else {
+                throw error;
+              }
             }
 
             const run = await start(ingestPdf, [
@@ -380,16 +489,31 @@ export function registerRequestDocumentTool(server: McpServer): void {
               },
             ]);
 
+            // Best-effort, as in POST /api/upload: the claim row is what
+            // matters and is already written, and the run id only saves a
+            // lookup when resuming.
+            await attachRun(uploaded.fileName, run.runId).catch((error) =>
+              console.warn(
+                `[request_document] could not attach run to ${uploaded.fileName}:`,
+                error
+              )
+            );
+
             // Every auto-ingest leaves a `document_requests` row behind, even
             // though no human approved it. That row is the only place the run
             // id is joined to a title, and it is what `ingestion_status`
             // answers from.
             const requestId = duplicate?.id ?? uuidv4();
             if (duplicate) {
+              // `COALESCE`, never a plain assignment. `pendingDuplicateAction`
+              // has already refused the case where the row names a different
+              // document, so this can only be filling a null or restating the
+              // same URL — and writing it that way means a future change to
+              // that decision still cannot destroy what a human recorded.
               await sql`
                 UPDATE document_requests
                 SET status = 'approved', run_id = ${run.runId}, resolved_at = NOW(),
-                    source_url = ${url}, status_detail = NULL
+                    source_url = COALESCE(source_url, ${url}), status_detail = NULL
                 WHERE id = ${requestId}
               `;
             } else {

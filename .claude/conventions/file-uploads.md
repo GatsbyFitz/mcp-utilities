@@ -96,6 +96,41 @@ bound, never a fetcher — and a URL already recorded in `uploads.source_url`
 (see [db/uploads_source_url.sql](../../db/uploads_source_url.sql)) is reported as
 already ingested instead of parsed again. `pnpm verify:publishers` pins all of it.
 
+**It may not resolve a request a human is still holding.** The first version
+did. On a pending row with the same title it set `status = 'approved'`,
+`resolved_at = NOW()`, cleared `status_detail` and **rewrote `source_url` to the
+caller's URL** — so a model could approve someone's review item and silently
+change which document it was for, with nothing left recording where it had
+pointed. The URL separates the three cases, and `pendingDuplicateAction` in
+[lib/documentRequests.ts](../../lib/documentRequests.ts) is where they live: the
+same URL *resolves* the row (the human asked for this exact document and it is
+now being ingested), a row holding no URL is *filled* (null held no information,
+so provenance is added rather than replaced), and a **different** URL is
+*refused* — two documents are in play under one title and the queue is where a
+human settles that. The decision is pure and separate from the tool precisely so
+an offline check can reach it; the `UPDATE` is written `COALESCE(source_url, …)`
+as well, so a later change to that decision still cannot destroy what a person
+recorded.
+
+**And it claims the document before it starts anything**, with
+`beginIngestionRun`, exactly as `POST /api/upload` does. The public path had no
+concurrency guard at all: `ingestion_runs`' primary key is what stops two
+callers naming one document from running two `ingestPdf` workflows over the same
+chunk ids, and the claim row is also the only durable handle on a run that dies
+*during* the parse — `recordResumePoint` writes a row from inside the workflow,
+which is too late for a parse that never banked. A caller that loses the race is
+told so and the blob it just downloaded is deleted, since every download gets
+its own uuid-prefixed pathname and so cannot touch the live run's copy.
+
+**The failure row is behind the queue cap, which it was not.** The
+`MAX_PENDING_REQUESTS` check sits after the auto-ingest block, so the `INSERT`
+recording a failed fetch bypassed it: a caller naming a host that answers 403
+could grow the pending queue without bound, one distinct title at a time, each
+row looking like an ordinary unreviewed request. Only the `INSERT` is gated — an
+`UPDATE` of a row that already exists adds none — and when the queue is full the
+tool says the failure was *not* recorded rather than implying a review will
+happen.
+
 ## Fetching by URL is the same fetcher
 
 A document the server fetches itself — an approved `request_document`, or an
