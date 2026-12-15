@@ -209,3 +209,92 @@ export interface IngestRunProgress {
   startedAt: string | null;
   completedAt: string | null;
 }
+
+// ---------------------------------------------------------------------------
+// Did the ingestion actually land?
+// ---------------------------------------------------------------------------
+// "The workflow completed" is not the answer. `recordUpload` is the last step,
+// so a completed run does mean a row exists — but a run that *reports* nothing
+// at all is the normal outcome when the run id has aged out of the runtime, and
+// two documents in the corpus completed their workflow while contributing
+// nothing a search can return.
+//
+// So the signal is read from the stores instead, in three parts:
+//
+//   1. a row in `uploads`, which only `recordUpload` writes;
+//   2. `chunks > 0`, because a document with no chunks is invisible to
+//      `search_docs` however cleanly its workflow finished;
+//   3. figures — but **conditionally**. `guide-to-cdr-apis.pdf` has 59 chunks
+//      and zero figures and is completely correct: it contains no diagrams. A
+//      document whose Markdown marked no page with `[Figure:` *should* have no
+//      figures, and demanding them would report every prose-only document as
+//      broken. The marker count is `figureReport.markedPages`, which is also
+//      the gate `extractFigures` itself uses.
+//
+// The third clause is the one that cannot always be decided. `markedPages` is
+// only available from a completed run's return value, so for a document whose
+// run the runtime has forgotten there is no way to tell "no diagrams" from
+// "the figure pipeline silently did nothing" — which is a real, observed
+// failure mode, not a hypothetical (a parse that omits the markers yields zero
+// figures and no error). That case reports `unverified` rather than either
+// verdict, because guessing it either way would be a claim this app cannot
+// support.
+
+export type IngestionVerdict = "complete" | "incomplete" | "unverified";
+
+export interface IngestionEvidence {
+  /** A row in `uploads` — written only by `recordUpload`, the final step. */
+  recorded: boolean;
+  chunks: number;
+  /** Counted from the vector index, never from a stored count. */
+  figures: number;
+  /**
+   * Pages the document's Markdown marked with `[Figure:`, or null when no run
+   * is left to say. Null is why `unverified` exists.
+   */
+  markedPages: number | null;
+}
+
+export function ingestionVerdict(
+  evidence: IngestionEvidence
+): { verdict: IngestionVerdict; because: string } {
+  if (!evidence.recorded) {
+    return {
+      verdict: "incomplete",
+      because:
+        "no row in uploads — recordUpload, the last step of the workflow, has not run",
+    };
+  }
+  if (evidence.chunks <= 0) {
+    return {
+      verdict: "incomplete",
+      because: "recorded in uploads with no chunks, so search_docs cannot return it",
+    };
+  }
+  if (evidence.figures > 0) {
+    return {
+      verdict: "complete",
+      because: `${evidence.chunks} chunks and ${evidence.figures} figures are indexed`,
+    };
+  }
+  if (evidence.markedPages === 0) {
+    return {
+      verdict: "complete",
+      because: `${evidence.chunks} chunks are indexed; the document's Markdown marked no figures, so having none is correct`,
+    };
+  }
+  if (evidence.markedPages === null) {
+    return {
+      verdict: "unverified",
+      because:
+        `${evidence.chunks} chunks are indexed and no figures are. No run remains to say whether ` +
+        "this document contains diagrams, so a silent figure failure cannot be told apart from a prose-only document",
+    };
+  }
+  return {
+    verdict: "incomplete",
+    because:
+      `${evidence.chunks} chunks are indexed, but the Markdown marked ${evidence.markedPages} ` +
+      "page(s) with [Figure: and no figures were stored",
+  };
+}

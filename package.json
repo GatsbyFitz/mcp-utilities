@@ -23,7 +23,8 @@
     "verify:aer-inference": "node --env-file-if-exists=.env.local --experimental-strip-types --import ./scripts/register-alias.mjs scripts/verify-aer-inference.mjs",
     "verify:context-caching": "node --experimental-strip-types --import ./scripts/register-alias.mjs scripts/verify-context-caching.mjs",
     "verify:ingest-secret": "node --experimental-strip-types --import ./scripts/register-alias.mjs scripts/verify-ingest-secret.mjs",
-    "verify:document-kinds": "node --experimental-strip-types --import ./scripts/register-alias.mjs scripts/verify-document-kinds.mjs"
+    "verify:document-kinds": "node --experimental-strip-types --import ./scripts/register-alias.mjs scripts/verify-document-kinds.mjs",
+    "verify:publishers": "node --experimental-strip-types --import ./scripts/register-alias.mjs scripts/verify-publishers.mjs"
   },
   "dependencies": {
     "@ai-sdk/google": "^4.0.10",

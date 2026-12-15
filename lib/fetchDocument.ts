@@ -255,16 +255,19 @@ async function fetchFollowingRedirects(startUrl: string): Promise<Response> {
 }
 
 /** Aborts the transfer the moment it exceeds the cap, rather than after. */
-function cappedStream(body: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> {
+function cappedStream(
+  body: ReadableStream<Uint8Array>,
+  maxBytes: number
+): ReadableStream<Uint8Array> {
   let seen = 0;
   return body.pipeThrough(
     new TransformStream<Uint8Array, Uint8Array>({
       transform(chunk, controller) {
         seen += chunk.byteLength;
-        if (seen > MAX_UPLOAD_BYTES) {
+        if (seen > maxBytes) {
           controller.error(
             new DocumentFetchError(
-              `Document exceeds the ${Math.round(MAX_UPLOAD_BYTES / 1024 / 1024)} MB limit`
+              `Document exceeds the ${Math.round(maxBytes / 1024 / 1024)} MB limit`
             )
           );
           return;
@@ -302,11 +305,25 @@ export function fileNameFromUrl(
  * One fetcher for every kind, deliberately. Everything above this line — the
  * resolved-address checks, the hand-followed redirects, the cap that aborts
  * mid-transfer — is what a second fetcher would quietly do without.
+ *
+ * `maxBytes` defaults to `MAX_UPLOAD_BYTES` (500 MB), which is what the Blob
+ * store will hold — not what the pipeline downstream can process. A caller
+ * with a tighter ceiling passes it here rather than growing a second fetcher
+ * for the same reason `DocumentKind` is a parameter: add a bound, never a
+ * fetcher. `request_document`'s unattended path passes the parse ceiling,
+ * because with no human watching, a PDF too large for `MARKDOWN_MODEL` would
+ * otherwise transfer in full, write to Blob, start a workflow and only then
+ * die as a `FatalError` inside `createMarkdown`.
+ *
+ * Both bounds honour it: the declared `content-length`, which refuses before a
+ * byte moves when the source is honest about the size, and `cappedStream`,
+ * which is what actually enforces it when the source is chunked or lying.
  */
 export async function downloadToBlob(
   url: string,
   fileName: string,
-  kind: DocumentKind
+  kind: DocumentKind,
+  maxBytes: number = MAX_UPLOAD_BYTES
 ): Promise<UploadedFile> {
   const res = await fetchFollowingRedirects(url);
 
@@ -318,15 +335,15 @@ export async function downloadToBlob(
   }
 
   const declared = Number(res.headers.get("content-length"));
-  if (Number.isFinite(declared) && declared > MAX_UPLOAD_BYTES) {
+  if (Number.isFinite(declared) && declared > maxBytes) {
     throw new DocumentFetchError(
       `Document is ${Math.round(declared / 1024 / 1024)} MB, over the ` +
-        `${Math.round(MAX_UPLOAD_BYTES / 1024 / 1024)} MB limit`
+        `${Math.round(maxBytes / 1024 / 1024)} MB limit`
     );
   }
   if (!res.body) throw new DocumentFetchError("Source returned an empty response");
 
-  const blob = await put(kind.pathname(fileName), cappedStream(res.body), {
+  const blob = await put(kind.pathname(fileName), cappedStream(res.body, maxBytes), {
     access: "public",
     addRandomSuffix: false,
     contentType: kind.contentTypeFor(fileName),

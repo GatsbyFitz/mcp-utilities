@@ -132,3 +132,73 @@ export function matchIndexedDocuments(
     .filter((m) => m.coverage >= threshold)
     .sort((a, b) => b.coverage - a.coverage);
 }
+
+// ---------------------------------------------------------------------------
+// Has this URL already been ingested?
+// ---------------------------------------------------------------------------
+// `matchIndexedDocuments` above answers "is there a document that *might* be
+// this one", which is the right question for a human reading a review queue
+// and the wrong one for an unattended fetch: 60% token overlap is a prompt to
+// look, not a decision. When a URL is supplied there is an exact question
+// available instead — have we already fetched *this file*? — and
+// `uploads.source_url` is what makes it answerable (db/uploads_source_url.sql).
+
+/**
+ * The identity half of a URL: host and path, without the query, the fragment,
+ * the scheme or a trailing slash.
+ *
+ * The scheme is dropped because a document is the same document over http and
+ * https. The query is dropped because a publisher's link carries tracking and
+ * cache-busting parameters that change between the page a model read and the
+ * page a person copied, while the path is what names the file. That cuts both
+ * ways and is the known limitation: a host that serves documents from
+ * `?id=1234` has one path for every file, and two different documents would
+ * compare equal. No such host is on the auto-ingest allowlist, and the guard
+ * fails towards "already have it" — a refusal a caller can see and argue with,
+ * rather than a silent second copy under a second name.
+ *
+ * Returns null for anything that will not parse, so a caller treats an
+ * unusable URL as "no answer" rather than matching it against other garbage.
+ */
+export function normalizeSourceUrl(url: string): string | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(url.trim());
+  } catch {
+    return null;
+  }
+  // Host is case-insensitive; the path is not, on plenty of servers, so it is
+  // left exactly as written.
+  const path = parsed.pathname.replace(/\/+$/, "");
+  return `${parsed.hostname.toLowerCase()}${path}`;
+}
+
+/** The indexed document already fetched from this URL, if there is one. */
+export function matchIngestedUrl(
+  url: string,
+  rows: readonly { name: string; sourceUrl: string | null }[]
+): string | null {
+  const wanted = normalizeSourceUrl(url);
+  if (!wanted) return null;
+  const hit = rows.find(
+    (row) => row.sourceUrl !== null && normalizeSourceUrl(row.sourceUrl) === wanted
+  );
+  return hit?.name ?? null;
+}
+
+/**
+ * The `source_url` column being absent, as opposed to the table being absent.
+ *
+ * Separate from `isMissingTable` because the consequences differ: no table
+ * means no queue at all, while no column means the queue works and only the
+ * exact re-ingest check is unavailable. The second must degrade to the
+ * file-name clash check rather than refuse the request.
+ */
+export function isMissingSourceUrlColumn(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /column .*source_url.* does not exist/i.test(message);
+}
+
+/** Names the file to run. Keep it a path someone can act on directly. */
+export const MISSING_SOURCE_URL_MESSAGE =
+  "The uploads.source_url column does not exist yet — run db/uploads_source_url.sql against the database.";
