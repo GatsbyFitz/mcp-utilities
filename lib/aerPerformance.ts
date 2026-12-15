@@ -269,7 +269,8 @@ export function observationCollisions(
     // the examples are the lead.
     if (examples.length < MAX_COLLISION_EXAMPLES) {
       examples.push(
-        `${row.retailer}/${row.metric}/${row.jurisdiction ?? "-"}/${row.periodLabel}: ` +
+        `${row.retailer}/${row.metric}/${row.jurisdiction ?? "-"}/` +
+          `${row.fuel ?? "-"}/${row.customerType ?? "-"}/${row.periodLabel}: ` +
           `${where} overwrites ${prior}`
       );
     }
