@@ -7,7 +7,7 @@ import {
   type SheetLike,
   type SheetMapping,
 } from "@/lib/sheetMapping";
-import { SHEET_MAPPING_MODEL, anthropicByok } from "@/lib/models";
+import { SHEET_MAPPING_MODEL, anthropicByok, billsToAnthropic } from "@/lib/models";
 import { mapPool } from "@/lib/pool";
 import {
   MAX_DEFINITION_CHARS,
@@ -496,6 +496,12 @@ export async function inferMappings(
 
   console.log(
     `[parseSchedule] ${mappings.length} data sheets, ${definitions.length} definitions captured` +
+      // Which way the billing went. `anthropicByok` degrades silently when
+      // ANTHROPIC_API_KEY is absent — the call still runs, through the same
+      // gateway, and Vercel credits pay for it — so without this line there is
+      // nothing in a successful run that distinguishes the two. `createMarkdown`
+      // logs the same fact for the same reason; this is the AER path's copy.
+      `, billed to ${billsToAnthropic(SHEET_MAPPING_MODEL) ? "our Anthropic account" : "Vercel"}` +
       (inferenceFailed.length > 0
         ? `, ${inferenceFailed.length} sheet(s) lost to inference: ${inferenceFailed.join(", ")}`
         : "")
