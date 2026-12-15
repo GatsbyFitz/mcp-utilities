@@ -20,7 +20,9 @@
 
 import {
   blockLabelKind,
+  canonicalCustomerType,
   canonicalDimensions,
+  canonicalFuel,
   canonicalJurisdiction,
 } from "@/lib/aerDimensions";
 import { isAnnualPeriodLabel, normalizePeriodLabel } from "@/lib/aerPerformance";
@@ -207,6 +209,16 @@ export const MAX_ROWS_PER_SHEET = 20_000;
 
 /** Column letters are what a mapping names, since that is how a person reads a sheet. */
 const COLUMN = /^[A-Z]{1,3}$/;
+
+/**
+ * How far right a sheet's title block is read for a stated dimension.
+ *
+ * The AER writes these in the top-left corner — `A3` the period span, `B3`
+ * and `C3` the fuel and the segment in one order or the other. Eight columns
+ * is well past that and still nowhere near the measurement columns of a
+ * sixty-seven column sheet, so a metric header cannot be read as a dimension.
+ */
+const TITLE_BLOCK_COLUMNS = 8;
 
 function text(value: string | number | null): string {
   return value === null || value === undefined ? "" : String(value).trim();
@@ -484,10 +496,58 @@ export function extractRows(sheet: SheetLike, mapping: SheetMapping): Observatio
     if (!label) return null;
     return canonicalJurisdiction(label) ? label : null;
   };
+  // ---------------------------------------------------------------------
+  // The same omission, for fuel and customer segment
+  // ---------------------------------------------------------------------
+  // `jurisdictionCell` was the first of these the model failed to relay, and
+  // it was not the last. On the Q4 2025-26 Schedule 2 workbook `inferMappings`
+  // returned "" for `fuelCell` *and* `customerTypeCell` on every sheet, and
+  // the sheets say both plainly:
+  //
+  //   Res Elec Cust#s & Mkt Contr      B3 = Electricity   C3 = Residential
+  //   SmLBiz Elec Cust#s & Mkt Contr   B3 = Electricity   C3 = Small Business
+  //
+  // Left null, all six `Cust#s & Mkt Contr` sheets wrote the same
+  // `(retailer, metric, period, jurisdiction)` key with no fuel and no
+  // segment to tell them apart: 33,212 of 90,968 observations overwrote
+  // another and five of the six sheets were discarded, with the surviving
+  // "customer_numbers" for a retailer's national residential electricity
+  // reading 1,158 — large gas customers — against a true ~1.5 million.
+  //
+  // So the same treatment: read what the sheet says. Not from a fixed cell,
+  // because the order of those cells already drifted once — Schedule 2 writes
+  // fuel then segment, Schedule 3 writes segment then fuel — but by scanning
+  // the title block above the table and asking the closed vocabularies which
+  // of the two each label is. Order-independent by construction, so the drift
+  // that produced the jurisdiction omission cannot produce this one.
+  //
+  // Two bounds keep it honest. It reads only rows above the header, so no
+  // data cell can be mistaken for a sheet-level label; and it is used **only
+  // when exactly one** value of that dimension appears, because a title block
+  // naming two fuels does not say which one the table is about, and a guess
+  // there is a wrong attribution on every row of the sheet.
+  //
+  // As with jurisdiction, it only ever fills a null: a mapping that names the
+  // cell still wins, a per-row column still wins over both, and nothing that
+  // reads correctly today changes.
+  const statedAbove = <T,>(canonical: (raw: string | null) => T | null): string | null => {
+    if (mapping.metricRow < 2) return null;
+    const found = new Map<T, string>();
+    for (let row = 1; row < mapping.metricRow; row++) {
+      for (let i = 1; i <= TITLE_BLOCK_COLUMNS; i++) {
+        const raw = text(sheet.cell(row, columnLetters(i)));
+        if (!raw) continue;
+        const key = canonical(raw);
+        if (key !== null && !found.has(key)) found.set(key, raw);
+      }
+    }
+    return found.size === 1 ? [...found.values()][0] : null;
+  };
   const sheetJurisdiction =
     sheetDim(mapping.sheetDimensions?.jurisdiction) ?? statedJurisdiction();
-  const sheetFuel = sheetDim(mapping.sheetDimensions?.fuel);
-  const sheetCustomerType = sheetDim(mapping.sheetDimensions?.customerType);
+  const sheetFuel = sheetDim(mapping.sheetDimensions?.fuel) ?? statedAbove(canonicalFuel);
+  const sheetCustomerType =
+    sheetDim(mapping.sheetDimensions?.customerType) ?? statedAbove(canonicalCustomerType);
 
   // One lookup per column, not per cell: the period of column F is the same
   // for all three hundred retailers below it.

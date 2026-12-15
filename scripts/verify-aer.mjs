@@ -926,6 +926,107 @@ console.log("The annual block to the right of the quarterly one:");
 }
 
 // ---------------------------------------------------------------------------
+// The same omission, for fuel and customer segment
+// ---------------------------------------------------------------------------
+// Observed on the Q4 2025-26 Schedule 2 workbook: `inferMappings` returned ""
+// for `fuelCell` and `customerTypeCell` on every sheet. The six
+// `Cust#s & Mkt Contr` sheets then wrote one observation key per
+// (retailer, metric, period, jurisdiction) with nothing to tell electricity
+// from gas or residential from large — 33,212 of 90,968 observations
+// overwrote another, and the figure that survived for a retailer's national
+// residential electricity count was 1,158 large *gas* customers against a
+// true ~1.5 million.
+//
+// The cells are in the title block, and their order is not fixed: Schedule 2
+// writes fuel then segment, Schedule 3 the reverse. So the fallback classifies
+// by vocabulary rather than by position.
+console.log("A fuel and segment the mapping did not relay:");
+{
+  const cells = {
+    A3: "Q4 2024-25 to Q4 2025-26", B3: "Electricity", C3: "Residential",
+    A4: "National", B4: "Customer numbers",
+    A5: "Retailer", B5: "Q4 2025-26",
+    A6: "AGL", B6: 1529235,
+  };
+  const sheet = sheetOf("Res Elec Cust#s & Mkt Contr", cells, 6);
+  const mapping = {
+    metricRow: 4, periodRow: 5,
+    dimensions: { retailer: "A" },
+    // Exactly what the model returned: all three cells omitted.
+    sheetDimensions: {},
+    metrics: [{ column: "B", raw: "Customer numbers", metric: "customer_numbers" }],
+  };
+
+  const row = extractRows(sheet, mapping)[0];
+  check("the fuel the sheet states is read", row?.fuel === "electricity", JSON.stringify(row));
+  check("and keeps the sheet's own spelling", row?.fuelRaw === "Electricity", row?.fuelRaw);
+  check("the customer segment too", row?.customerType === "residential", row?.customerType);
+  check("and its spelling", row?.customerTypeRaw === "Residential", row?.customerTypeRaw);
+  check("the value still comes from the cell", row?.value === 1529235, JSON.stringify(row?.value));
+
+  // Schedule 3 writes the same two cells the other way round, which is the
+  // drift that produced the jurisdiction omission in the first place.
+  const reversed = sheetOf("Disconnections Resi", {
+    ...cells, B3: "Residential", C3: "Electricity",
+  }, 6);
+  const swapped = extractRows(reversed, mapping)[0];
+  check("the order of those two cells does not matter",
+    swapped?.fuel === "electricity" && swapped?.customerType === "residential",
+    JSON.stringify(swapped));
+
+  // The sister sheet in the same workbook, which collided with the one above
+  // for want of a segment.
+  const smallBusiness = sheetOf("SmLBiz Elec Cust#s & Mkt Contr", {
+    ...cells, C3: "Small Business", B6: 128400,
+  }, 6);
+  const sister = extractRows(smallBusiness, mapping)[0];
+  check("the sister sheet reads a different segment",
+    sister?.customerType === "small_business", JSON.stringify(sister));
+  check("so the two no longer share an observation key",
+    observationKey({ ...row, schedule: 2 }) !== observationKey({ ...sister, schedule: 2 }),
+    observationKey({ ...row, schedule: 2 }));
+
+  // A mapping that names the cell still wins, as with jurisdiction.
+  const named = { ...mapping, sheetDimensions: { fuel: "C3", customerType: "B3" } };
+  const byMapping = extractRows(reversed, named)[0];
+  check("a mapping that names the cells is unaffected",
+    byMapping?.fuel === "electricity" && byMapping?.customerType === "residential",
+    JSON.stringify(byMapping));
+
+  // A per-row column is finer still, and must keep winning.
+  const perRow = sheetOf("Both fuels", { ...cells, C6: "Gas" }, 6);
+  const withColumn = extractRows(perRow, {
+    ...mapping,
+    dimensions: { retailer: "A", fuel: "C" },
+  })[0];
+  check("a per-row fuel column still wins over the title block",
+    withColumn?.fuel === "gas", JSON.stringify(withColumn));
+
+  // The guard. A title block naming two fuels does not say which the table is
+  // about, and a guess there is a wrong attribution on every row.
+  const ambiguous = sheetOf("Elec & Gas Cust#s", {
+    ...cells, C3: "Residential", D3: "Gas",
+  }, 6);
+  const unresolved = extractRows(ambiguous, mapping)[0];
+  check("two fuels above the table resolve to neither",
+    unresolved?.fuel === null, JSON.stringify(unresolved));
+  check("while the segment, stated once, is still read",
+    unresolved?.customerType === "residential", unresolved?.customerType);
+
+  // And nothing is invented where the sheet says nothing.
+  const silent = sheetOf("Complaints All", {
+    A4: "Retailer", B4: "Complaints",
+    A5: "Retailer", B5: "Q4 2025-26",
+    A6: "AGL", B6: 42,
+  }, 6);
+  const quiet = extractRows(silent, {
+    ...mapping, metrics: [{ column: "B", raw: "Complaints", metric: "complaints" }],
+  })[0];
+  check("a sheet that states neither gets neither",
+    quiet?.fuel === null && quiet?.customerType === null, JSON.stringify(quiet));
+}
+
+// ---------------------------------------------------------------------------
 // A row with no jurisdiction is a third scope, not a sub-national one
 // ---------------------------------------------------------------------------
 // Observed on the first Schedule 3 ingest. That workbook's sheets put the
