@@ -1,11 +1,15 @@
 import type { McpServer } from "@modelcontextprotocol/server";
 import * as z from "zod/v4";
 import { v4 as uuidv4 } from "uuid";
+import { start } from "workflow/api";
 import { sql } from "@/lib/db";
 import {
   matchIndexedDocuments,
+  matchIngestedUrl,
   isDuplicatePendingRequest,
   isMissingTable,
+  isMissingSourceUrlColumn,
+  MISSING_SOURCE_URL_MESSAGE,
   MISSING_TABLE_MESSAGE,
   MAX_PENDING_REQUESTS,
   MAX_REASON_LENGTH,
@@ -13,14 +17,50 @@ import {
   MAX_URL_LENGTH,
   normalizeTitle,
 } from "@/lib/documentRequests";
+import {
+  AUTO_INGEST_HOSTS,
+  isAutoIngestable,
+  publisherForUrl,
+} from "@/lib/publishers";
+import { DocumentFetchError, downloadToBlob, fileNameFromUrl, PDF_KIND } from "@/lib/fetchDocument";
+import { MAX_UPLOAD_BYTES, normalizeName } from "@/lib/upload";
+import { MARKDOWN_MODEL, maxInlinePdfBytes } from "@/lib/models";
+import { ingestPdf } from "@/app/api/upload/workflow";
 
 /**
- * `request_document` records a gap in the corpus. It deliberately does not
- * fetch anything: `/mcp` is public (see middleware.ts), so this is an
- * unauthenticated write, and a tool that downloaded a model-supplied URL
+ * `request_document` records a gap in the corpus. By default it deliberately
+ * does not fetch anything: `/mcp` is public (see middleware.ts), so this is an
+ * unauthenticated write, and a tool that downloaded any model-supplied URL
  * server-side would be an open SSRF proxy. The URL is stored as a suggestion
  * and is only ever fetched after a signed-in human approves it on the upload
  * page.
+ *
+ * `autoIngest` is the one exception, and it is bounded by a *host allowlist*
+ * rather than by a credential. The reasoning is worth keeping, because the
+ * obvious alternative — reuse `MCP_INGEST_SECRET`, as `submit_schedule` does —
+ * does not address what is actually at risk here:
+ *
+ *   - SSRF is already handled. `assertPublicHost` resolves the hostname and
+ *     checks the resolved addresses on every redirect hop, so an internal
+ *     address cannot be reached whoever asks.
+ *   - What remains is (a) public Blob storage as free arbitrary file hosting,
+ *     (b) unauthenticated spend — one Sonnet parse plus roughly eighty Haiku
+ *     calls per document, billed to our Anthropic account through BYOK, and
+ *     (c) corpus poisoning: a planted PDF becoming a *cited regulatory source*
+ *     that `search_docs` hands back with a blob URL attached.
+ *   - (c) is the one that matters, and a secret does not bound it. A secret
+ *     bounds *who* may ingest; only an allowlist bounds *what* may be ingested.
+ *     Anyone holding a leaked secret could still name any URL on the internet.
+ *
+ * So the set of fetchable publishers is a code-level decision, reviewed in a
+ * diff, and is deliberately **not** overridable by a runtime credential. See
+ * lib/publishers.ts, which also records why AEMO is absent.
+ *
+ * A URL that is not on the list is not an error: nothing was offered and
+ * rejected, so the `request_document` contract still applies and the request
+ * is queued for a human exactly as it always was. That is the difference from
+ * `submit_schedule`, whose third outcome refuses *and* writes nothing —
+ * a hostname is not a credential.
  */
 export function registerRequestDocumentTool(server: McpServer): void {
   server.registerTool(
@@ -45,7 +85,16 @@ export function registerRequestDocumentTool(server: McpServer): void {
         "direct link to the PDF can be approved and ingested in one action, " +
         "while one without it stalls until a human goes and finds the file. " +
         "It is worth a search to locate the publisher's download link before " +
-        "calling this.",
+        "calling this. " +
+        "Set `autoIngest` to true to have the document fetched and ingested " +
+        "immediately when its `sourceUrl` is on a small allowlist of publisher " +
+        "hosts (currently: " +
+        AUTO_INGEST_HOSTS.join(", ") +
+        "). Any other host is still queued for human review, so autoIngest is " +
+        "always safe to set — but check the response before telling the user " +
+        "the document is available: only `status: \"ingesting\"` means it is " +
+        "actually being added, and even then it takes a few minutes to become " +
+        "searchable.",
       inputSchema: z.object({
         title: z
           .string()
@@ -71,6 +120,16 @@ export function registerRequestDocumentTool(server: McpServer): void {
           .max(200)
           .describe("Who or what is asking, if the client knows")
           .optional(),
+        autoIngest: z
+          .boolean()
+          .describe(
+            "Fetch and ingest the document now, without waiting for human review. " +
+              "Only honoured when sourceUrl points at an allowlisted publisher host " +
+              "(" +
+              AUTO_INGEST_HOSTS.join(", ") +
+              "); any other host falls back to the review queue and the response says so"
+          )
+          .optional(),
         checkedIndexedDocuments: z
           .boolean()
           .describe(
@@ -79,7 +138,7 @@ export function registerRequestDocumentTool(server: McpServer): void {
           ),
       }),
     },
-    async ({ title, reason, sourceUrl, requestedBy, checkedIndexedDocuments }) => {
+    async ({ title, reason, sourceUrl, requestedBy, autoIngest, checkedIndexedDocuments }) => {
       try {
         const trimmed = title.trim();
         const key = normalizeTitle(trimmed);
@@ -110,10 +169,30 @@ export function registerRequestDocumentTool(server: McpServer): void {
         // title ("B2B Procedure: Technical Delivery Specification") while the
         // corpus stores a file name ("B2B-Procedure-Technical-Delivery-Spec-
         // v3.2.pdf"), and no substring of one appears in the other.
-        const indexed = await sql`SELECT name FROM uploads`;
+        const url = sourceUrl?.trim() || null;
+
+        // One read serving two different "do we already have this?" questions:
+        // the title comparison below, and the exact-URL check that guards the
+        // unattended path. `source_url` is created by hand like every other
+        // column here, so a deployment that has not run the migration still
+        // gets the title check rather than an error.
+        let indexed: { name: string; sourceUrl: string | null }[];
+        try {
+          const rows = await sql`SELECT name, source_url FROM uploads`;
+          indexed = rows.map((row) => ({
+            name: row.name as string,
+            sourceUrl: (row.source_url as string | null) ?? null,
+          }));
+        } catch (error) {
+          if (!isMissingSourceUrlColumn(error)) throw error;
+          console.warn(`[request_document] ${MISSING_SOURCE_URL_MESSAGE}`);
+          const rows = await sql`SELECT name FROM uploads`;
+          indexed = rows.map((row) => ({ name: row.name as string, sourceUrl: null }));
+        }
+
         const matches = matchIndexedDocuments(
           trimmed,
-          indexed.map((row) => row.name as string)
+          indexed.map((row) => row.name)
         ).slice(0, 3);
 
         if (matches.length > 0) {
@@ -141,12 +220,44 @@ export function registerRequestDocumentTool(server: McpServer): void {
           };
         }
 
+        // Exact-URL match, which the title comparison above cannot make. Two
+        // byte-identical copies of one AEMO procedure are already in the
+        // corpus under names a browser's "-2"/"-3" download suffix made
+        // distinct, so the file name is not an identity — see
+        // db/uploads_source_url.sql. Checked for every caller, not just the
+        // unattended one: a request for a document already held is not worth
+        // queueing whoever asks.
+        const ingestedAs = url ? matchIngestedUrl(url, indexed) : null;
+        if (ingestedAs) {
+          return {
+            content: [
+              {
+                type: "text" as const,
+                text:
+                  `No request was created — the knowledge base already holds the ` +
+                  `document at that URL, indexed as "${ingestedAs}". Search again ` +
+                  `using that exact name.`,
+              },
+            ],
+            structuredContent: {
+              created: false,
+              reason: "already-ingested",
+              title: trimmed,
+              sourceUrl: url,
+              indexedAs: ingestedAs,
+            },
+          };
+        }
+
         const pending = await sql`
           SELECT id, title FROM document_requests WHERE status = 'pending'
         `;
 
+        const publisher = url ? publisherForUrl(url) : null;
+        const willIngest = autoIngest === true && url !== null && publisher !== null;
+
         const duplicate = pending.find((row) => normalizeTitle(row.title) === key);
-        if (duplicate) {
+        if (duplicate && !willIngest) {
           return {
             content: [
               {
@@ -163,6 +274,163 @@ export function registerRequestDocumentTool(server: McpServer): void {
               title: trimmed,
             },
           };
+        }
+
+        if (willIngest && url) {
+          // Chunk ids are built from the file name, so two documents sharing
+          // one name share an id namespace and the second overwrites the
+          // first. The URL check above did not match, so this is a different
+          // URL arriving at the same name — exactly the case a human should
+          // look at, and the queue is where that happens.
+          const fileName = fileNameFromUrl(url, trimmed, PDF_KIND);
+          const clash = indexed.find((row) => normalizeName(row.name) === normalizeName(fileName));
+
+          if (!clash) {
+            // `downloadToBlob` otherwise bounds only what Blob will hold
+            // (500 MB). With nobody watching, a PDF over the parse ceiling
+            // would transfer in full, write to Blob, start a workflow and die
+            // in `createMarkdown` as a FatalError — paid for, with nothing to
+            // show and no-one reading the log.
+            const ceiling = Math.min(
+              MAX_UPLOAD_BYTES,
+              maxInlinePdfBytes(MARKDOWN_MODEL) ?? MAX_UPLOAD_BYTES
+            );
+
+            let uploaded;
+            try {
+              uploaded = await downloadToBlob(url, fileName, PDF_KIND, ceiling);
+            } catch (error) {
+              const detail =
+                error instanceof DocumentFetchError
+                  ? error.message
+                  : error instanceof Error
+                    ? error.message
+                    : String(error);
+              if (!(error instanceof DocumentFetchError)) {
+                console.error("[request_document] auto-ingest fetch failed:", error);
+              }
+
+              // The gap is still real, so it is still recorded — but as a
+              // pending request carrying why the fetch failed, which is both
+              // what a reviewer needs and what `ingestion_status` reads back.
+              const failedId = duplicate?.id ?? uuidv4();
+              if (duplicate) {
+                await sql`
+                  UPDATE document_requests SET status_detail = ${detail} WHERE id = ${failedId}
+                `;
+              } else {
+                await sql`
+                  INSERT INTO document_requests (id, title, reason, source_url, requested_by, status_detail)
+                  VALUES (
+                    ${failedId},
+                    ${trimmed},
+                    ${reason?.trim() || null},
+                    ${url},
+                    ${requestedBy?.trim() || null},
+                    ${detail}
+                  )
+                `;
+              }
+
+              // Returned, not merely logged: "Source returned 403 Forbidden"
+              // is precisely what stops a caller retrying a host that will
+              // never answer. Per .claude/rules/mcp-tools.md the reader here
+              // is a model, not a browser.
+              return {
+                isError: true,
+                content: [
+                  {
+                    type: "text" as const,
+                    text:
+                      `Could not fetch "${trimmed}" from ${url}: ${detail}. Nothing was ` +
+                      `ingested. The request was logged for human review with that ` +
+                      `failure attached — do not tell the user the document is ` +
+                      `available, and do not retry the same URL.`,
+                  },
+                ],
+                structuredContent: {
+                  created: true,
+                  requestId: failedId,
+                  title: trimmed,
+                  status: "pending",
+                  sourceUrl: url,
+                  reason: "fetch-failed",
+                  detail,
+                },
+              };
+            }
+
+            const run = await start(ingestPdf, [
+              {
+                fileName: uploaded.fileName,
+                sizeBytes: uploaded.sizeBytes,
+                blob: {
+                  url: uploaded.url,
+                  downloadUrl: uploaded.downloadUrl,
+                  pathname: uploaded.pathname,
+                },
+                sourceUrl: url,
+              },
+            ]);
+
+            // Every auto-ingest leaves a `document_requests` row behind, even
+            // though no human approved it. That row is the only place the run
+            // id is joined to a title, and it is what `ingestion_status`
+            // answers from.
+            const requestId = duplicate?.id ?? uuidv4();
+            if (duplicate) {
+              await sql`
+                UPDATE document_requests
+                SET status = 'approved', run_id = ${run.runId}, resolved_at = NOW(),
+                    source_url = ${url}, status_detail = NULL
+                WHERE id = ${requestId}
+              `;
+            } else {
+              await sql`
+                INSERT INTO document_requests (id, title, reason, source_url, requested_by, status, run_id, resolved_at)
+                VALUES (
+                  ${requestId},
+                  ${trimmed},
+                  ${reason?.trim() || null},
+                  ${url},
+                  ${requestedBy?.trim() || null},
+                  'approved',
+                  ${run.runId},
+                  NOW()
+                )
+              `;
+            }
+
+            return {
+              content: [
+                {
+                  type: "text" as const,
+                  text:
+                    `Fetching "${trimmed}" from ${publisher?.name ?? "the publisher"} and ` +
+                    `ingesting it now as ${uploaded.fileName} (run ${run.runId}). It is ` +
+                    `NOT searchable yet — parsing, embedding and graph extraction take a ` +
+                    `few minutes. Call ingestion_status with this run id to see whether it ` +
+                    `finished, and do not cite the document until it has.`,
+                },
+              ],
+              structuredContent: {
+                created: true,
+                requestId,
+                title: trimmed,
+                status: "ingesting",
+                sourceUrl: url,
+                fileName: uploaded.fileName,
+                runId: run.runId,
+                publisher: publisher?.name ?? null,
+              },
+            };
+          }
+
+          // Fell through on a name clash. The queue path below records it.
+          console.warn(
+            `[request_document] not auto-ingesting ${url}: ` +
+              `"${fileName}" clashes with the indexed "${clash.name}"`
+          );
         }
 
         if (pending.length >= MAX_PENDING_REQUESTS) {
@@ -191,17 +459,39 @@ export function registerRequestDocumentTool(server: McpServer): void {
           )
         `;
 
-        const url = sourceUrl?.trim() || null;
-
         // Reflect back what the request can actually do, rather than a flat
         // acknowledgement: with a link a reviewer approves and ingestion
         // starts; without one the request sits until someone hunts the file
         // down, and the model is the party best placed to have found it.
-        const followUp = url
+        let followUp = url
           ? `A reviewer can approve it and the PDF will be fetched from ${url} automatically.`
           : `No source URL was supplied, so it cannot be approved until someone locates ` +
             `the PDF by hand. If you can find a direct link to the file, say so — it can ` +
             `be added when the request is reviewed.`;
+
+        // Say why autoIngest did not happen, naming the condition rather than
+        // silently ignoring the flag. A model that asked for immediate
+        // ingestion and got a queue entry will otherwise report the document
+        // as added.
+        if (autoIngest === true) {
+          if (!url) {
+            followUp +=
+              ` autoIngest was requested but no sourceUrl was given, so there was ` +
+              `nothing to fetch.`;
+          } else if (!isAutoIngestable(url)) {
+            followUp +=
+              ` autoIngest was requested but ${url} is not on the allowlist of ` +
+              `publisher hosts this server will fetch from (${AUTO_INGEST_HOSTS.join(", ")}), ` +
+              `so it was queued for human review instead. That is a deliberate limit, ` +
+              `not a transient failure — asking again with the same host will not ` +
+              `change it.`;
+          } else {
+            followUp +=
+              ` autoIngest was requested and the host is allowed, but the file name ` +
+              `it would be stored under is already taken by a different document, so ` +
+              `a human needs to look at it.`;
+          }
+        }
 
         return {
           content: [

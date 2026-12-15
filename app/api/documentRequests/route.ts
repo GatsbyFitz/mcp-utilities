@@ -141,7 +141,16 @@ export async function POST(req: NextRequest) {
       // anything else is logged and reported generically.
       const detail =
         error instanceof DocumentFetchError ? error.message : "Could not fetch the document";
-      if (!(error instanceof DocumentFetchError)) {
+      // Both branches log. Only the second did, and the asymmetry cost real
+      // time: two approvals failed with `Source returned 403 Forbidden`, which
+      // went to `status_detail` and nowhere else, so the deployment's logs held
+      // no `[documentRequests]` line at all — making "the route was never hit",
+      // "the fetch failed" and "it is still running" indistinguishable from
+      // outside. A DocumentFetchError is the *expected* failure here, and the
+      // expected failure is the one worth being able to see.
+      if (error instanceof DocumentFetchError) {
+        console.warn(`[documentRequests] fetch refused for ${id} (${target}): ${detail}`);
+      } else {
         console.error("[documentRequests] fetch failed:", error);
       }
       await sql`

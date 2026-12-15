@@ -62,6 +62,40 @@ That third row is the one worth keeping. A wrong secret quietly becoming a queue
 
 The queue is resolved by `POST /api/scheduleRequests`, which is where a queued URL is finally fetched — the same shape as `documentRequests`, and the same reason: approval by a signed-in human is the event that makes a model-supplied URL safe to fetch. The operator can correct the schedule and period on approval, because those two fields are the workbook's identity and a quarter stored under the wrong label is wrong in a way no later query can detect.
 
+## A fourth way in: `autoIngest`, bounded by publisher rather than by credential
+
+`request_document` takes `autoIngest`, and with it the tool does what the rest
+of its contract refuses: fetches the supplied URL from inside the deployment and
+starts `ingestPdf`. What bounds it is not a secret but the host allowlist in
+[lib/publishers.ts](../../lib/publishers.ts), and the asymmetry with
+`submit_schedule` above is deliberate.
+
+`assertPublicHost` already closes the SSRF class on every redirect hop, so what
+is left at risk is public Blob as free file hosting, unauthenticated spend on a
+Sonnet parse plus ~80 Haiku calls billed to us through BYOK, and — the one that
+matters — **corpus poisoning**: a planted PDF becoming a cited regulatory
+source, handed back by `search_docs` with a blob URL attached. A secret does not
+bound that. A secret bounds *who* may ingest; only an allowlist bounds *what*
+may be ingested, and anyone holding a leaked secret could still name any URL on
+the internet. So the publisher set is a code-level decision reviewed in a diff
+and is deliberately **not** overridable by a runtime credential.
+
+The outcomes differ from `submit_schedule`'s third row in exactly one place: a
+host that is not on the list **still queues**. Nothing was offered and refused —
+a hostname is not a credential — so the ordinary `request_document` contract
+applies and the response names the permitted hosts rather than erroring.
+
+AEMO is absent from the list, and that is measured rather than cautious: the
+deployment gets `403 Forbidden` from Cloudflare on every `aemo.com.au` path,
+static `/-/media/files/**.pdf` included, in the same minute `aer.gov.au` answers
+normally. Listing a host is a claim this app can reach it. Two further bounds
+travel with the fetch: the max-bytes cap is threaded into `downloadToBlob` as a
+**parameter** (`maxInlinePdfBytes(MARKDOWN_MODEL)`, ~23 MB, against the 500 MB
+`MAX_UPLOAD_BYTES` default) rather than by adding a second fetcher — add a
+bound, never a fetcher — and a URL already recorded in `uploads.source_url`
+(see [db/uploads_source_url.sql](../../db/uploads_source_url.sql)) is reported as
+already ingested instead of parsed again. `pnpm verify:publishers` pins all of it.
+
 ## Fetching by URL is the same fetcher
 
 A document the server fetches itself — an approved `request_document`, or an

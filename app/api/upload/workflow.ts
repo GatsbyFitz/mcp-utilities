@@ -55,7 +55,17 @@ export async function ingestPdf(input: IngestInput) {
     sourcesFromFigures(input.fileName, figures)
   );
 
-  await recordUpload(input.fileName, input.sizeBytes, blob, chunkCount, markdownUrl);
+  await recordUpload(
+    input.fileName,
+    input.sizeBytes,
+    blob,
+    chunkCount,
+    markdownUrl,
+    // Null for a browser upload. Set when the server fetched the PDF itself,
+    // which is the only case where "have we already ingested this URL?" has an
+    // answer — see db/uploads_source_url.sql.
+    input.sourceUrl ?? null
+  );
 
   return {
     fileName: input.fileName,
