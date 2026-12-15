@@ -3,10 +3,11 @@ import { getToken } from "next-auth/jwt";
 import { start } from "workflow/api";
 import { SCHEDULES, normalizePeriodLabel, periodBounds, type Schedule } from "@/lib/aerPerformance";
 import {
-  DocumentFetchError,
   SPREADSHEET_KIND,
+  describeFetchFailure,
   downloadToBlob,
   fileNameFromUrl,
+  isFetchRefusal,
 } from "@/lib/fetchDocument";
 import {
   MISSING_SCHEDULE_REQUESTS_MESSAGE,
@@ -151,11 +152,11 @@ export async function POST(req: NextRequest) {
       fileName = fetched.fileName;
     } catch (error) {
       // A refusal names what was wrong with the source and is safe to show —
-      // it is a URL the operator just looked at. Anything else is logged and
-      // reported generically, per the api-routes rule.
-      const detail =
-        error instanceof DocumentFetchError ? error.message : "Could not fetch the workbook";
-      if (!(error instanceof DocumentFetchError)) {
+      // it is a URL the operator just looked at. Described by the shared
+      // helper so this route and `documentRequests` cannot drift, and so a
+      // refusal wrapped by `put` is still reported as the refusal it is.
+      const detail = describeFetchFailure(error);
+      if (!isFetchRefusal(error)) {
         console.error("[scheduleRequests] fetch failed:", error);
       }
       await resolveScheduleRequest(request.id, "failed", detail, null);

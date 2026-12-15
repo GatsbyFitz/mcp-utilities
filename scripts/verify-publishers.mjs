@@ -24,6 +24,11 @@
  *      `MAX_UPLOAD_BYTES` (500 MB) while the parse dies above ~23 MB, so if the
  *      tighter bound ever stops being the one passed, the only symptom is a
  *      provider error deep inside `createMarkdown` on a file already in Blob.
+ *   4. **A failure says which failure it was.** The reason is written once, to
+ *      `status_detail`, and read back months later; a sentence that fits every
+ *      cause equally is the same as having stored nothing. A row from
+ *      2026-09-16 reading "Could not fetch the document" is what this section
+ *      was written from.
  */
 import {
   AUTO_INGEST_HOSTS,
@@ -35,6 +40,11 @@ import { matchIngestedUrl, normalizeSourceUrl } from "@/lib/documentRequests";
 import { MARKDOWN_MODEL, maxInlinePdfBytes } from "@/lib/models";
 import { MAX_UPLOAD_BYTES } from "@/lib/upload";
 import { ingestionVerdict } from "@/lib/ingestSteps";
+import {
+  DocumentFetchError,
+  describeFetchFailure,
+  isFetchRefusal,
+} from "@/lib/fetchDocument";
 
 let failed = false;
 const fail = (message, detail) => {
@@ -200,6 +210,92 @@ check(
     { recorded: true, chunks: 1, figures: 0, markedPages: null },
     { recorded: true, chunks: 1, figures: 1, markedPages: 1 },
   ].every((e) => ingestionVerdict(e).because.length > 10)
+);
+
+// --- 4. Why did it fail? --------------------------------------------------
+// The reason survives in exactly one place, so it has to be the reason and not
+// a category. The case that was wrong in production is the *wrapped* refusal:
+// `cappedStream` errors the stream and `put` rejects with its own error around
+// it, so an `instanceof` test on the top-level error misses the single most
+// informative failure on this path.
+console.log("\nWhy did it fail?");
+
+const refusal = new DocumentFetchError("Source returned 403 Forbidden");
+
+check(
+  "a refusal is quoted, not categorised",
+  describeFetchFailure(refusal) === "Source returned 403 Forbidden",
+  "a caller needs the status code to know whether retrying is pointless"
+);
+check("a refusal is recognised as one", isFetchRefusal(refusal));
+
+const wrapped = new Error("Vercel Blob: upload failed", { cause: refusal });
+check(
+  "a refusal wrapped by the Blob client is still the refusal",
+  describeFetchFailure(wrapped) === "Source returned 403 Forbidden",
+  "this is the regression: `put` rewraps the size-cap refusal and the reason was lost"
+);
+check("a wrapped refusal is recognised as one", isFetchRefusal(wrapped));
+check(
+  "a refusal two causes deep is still found",
+  describeFetchFailure(new Error("outer", { cause: wrapped })) === "Source returned 403 Forbidden"
+);
+
+// Identity can break where shape does not: two copies of lib/fetchDocument in
+// one bundle would defeat `instanceof` and the symptom would be precisely the
+// blindness this file is about.
+class LookalikeError extends Error {
+  name = "DocumentFetchError";
+}
+check(
+  "a refusal is matched by shape as well as identity",
+  describeFetchFailure(new LookalikeError("Document exceeds the 23 MB limit")) ===
+    "Document exceeds the 23 MB limit"
+);
+
+const unexpected = Object.assign(new TypeError("fetch failed"), { code: "ECONNRESET" });
+const described = describeFetchFailure(unexpected);
+check(
+  "an unexpected failure names what threw and its code",
+  described.includes("TypeError") && described.includes("ECONNRESET"),
+  "'Could not fetch the document' is what this replaces"
+);
+check(
+  "an unexpected failure says it was not the source refusing",
+  described.includes("not a refusal") && described.includes("logs"),
+  "otherwise it reads as the source's fault and the operator looks in the wrong place"
+);
+check("an unexpected failure is not reported as a refusal", !isFetchRefusal(unexpected));
+check(
+  "a code on the cause is still found",
+  describeFetchFailure(new Error("terminated", { cause: Object.assign(new Error("x"), { code: "UND_ERR_SOCKET" }) }))
+    .includes("UND_ERR_SOCKET")
+);
+
+// The two bounds that make quoting safe at all, given `ingestion_status`
+// serves this column over the unauthenticated /mcp endpoint.
+check(
+  "a token-shaped string is redacted out of a quoted refusal",
+  !describeFetchFailure(
+    new DocumentFetchError("rejected: Bearer abcdef0123456789abcdef0123")
+  ).includes("abcdef0123456789abcdef0123"),
+  "redaction is the control here, not a belt-and-braces"
+);
+check(
+  "a long message is clamped",
+  describeFetchFailure(new DocumentFetchError("x".repeat(4000))).length <= 300
+);
+check(
+  "a self-referencing cause chain terminates",
+  (() => {
+    const loop = new Error("loop");
+    loop.cause = loop;
+    return typeof describeFetchFailure(loop) === "string";
+  })()
+);
+check(
+  "a non-Error is described rather than thrown on",
+  describeFetchFailure("something went wrong").includes("something went wrong")
 );
 
 console.log(

@@ -107,6 +107,40 @@ a supplied URL leaves from inside the deployment, where it can reach metadata
 endpoints and anything else not exposed to the internet. A second fetcher would
 lose all of that while looking like it worked. Add a kind; never a fetcher.
 
+## Why a fetch failed is written once, so it has to be the reason
+
+`describeFetchFailure` in [lib/fetchDocument.ts](../../lib/fetchDocument.ts) is
+what every caller stores in `status_detail`: `POST /api/documentRequests`,
+`POST /api/scheduleRequests` and `request_document`'s unattended path. One
+helper rather than a ternary at each site, for two reasons that were both
+found the expensive way.
+
+**A refusal is often wrapped rather than thrown.** `cappedStream` errors the
+stream with a `DocumentFetchError` and `put` then rejects with an error of its
+own carrying it as `cause`, so `error instanceof DocumentFetchError` is false
+for the single most informative failure on this path — a document over the
+size cap. The review queue holds a row from 2026-09-16 reading `Could not
+fetch the document`, and three months on there is no way to tell whether that
+was a 403, a hop timeout or the cap, because the generic sentence fits all
+three. The cause chain is walked now, and shape is accepted alongside identity
+for the reason `asNotionError` accepts it.
+
+**And the reader is not necessarily signed in.** `ingestion_status` serves
+`status_detail` over the public `/mcp` endpoint, which is a weaker premise than
+the one [`describeSyncError`](../../lib/syncErrors.ts) reasons from — that the
+only reader is an operator who can already see the logs. So quoted text is
+redacted *and* length-clamped here, and an unexpected failure is described by
+stage, name and code rather than quoted at length. What is quoted is worth the
+exposure: every throw site in that file names a status code, a host, a hop
+timeout or a byte cap, and those are exactly the facts that tell a caller to
+stop retrying.
+
+`resolved_at` is set on a failed row as well as an approved one. Without it the
+row renders as "not yet resolved" — open, waiting, when nothing is going to
+pick it up — and the failure has no timestamp at all. `resolveScheduleRequest`
+had always done this for the sibling table; `document_requests` was the one
+that drifted.
+
 ## Do not use `onUploadCompleted`
 
 It is a Blob-to-server callback that cannot reach `localhost`, so depending on
