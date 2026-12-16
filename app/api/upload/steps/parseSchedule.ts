@@ -344,6 +344,22 @@ export async function inferMappings(
   "use step";
 
   const known = (await knownMetrics(schedule)).map((m) => ({ metric: m.metric, aliases: m.aliases }));
+  // `matchesKnownMetric` was trusted verbatim, and it is a free-form string
+  // from a model. Two things followed, both visible in the Schedule 4 logs.
+  // Keys cut off mid-word entered the vocabulary —
+  // `…_hardship_program_in_the_prev`, `…_completed_the_hardship_progra` —
+  // which `canonicalMetric` cannot produce, since it truncates at 120 and
+  // these are shorter. And two *different* headers can be handed the same
+  // invented key, which is a guaranteed observation-key collision that
+  // `mappingProblems` then refuses, costing the whole sheet: Schedule 4 loses
+  // 11 of 15 and Schedule 3 up to 9 of 28 that way.
+  //
+  // The field's entire purpose is to point at a key that already exists, so
+  // anything not on the list is not a match — it is a new metric, and a new
+  // metric's key is `canonicalMetric(header)`, which is derived from the
+  // header and so cannot collapse two different headers onto one key. The
+  // rename path is untouched: a real match still keeps the existing key.
+  const knownKeys = new Set(known.map((k) => k.metric));
 
   // ---------------------------------------------------------------------
   // One call per sheet, fanned out — not a sequential loop
@@ -448,11 +464,27 @@ export async function inferMappings(
             raw: m.header.trim(),
             // A matched rename keeps the existing key; anything else gets its
             // own, derived from the header.
-            metric: m.matchesKnownMetric.trim() || canonicalMetric(m.header),
+            metric: knownKeys.has(m.matchesKnownMetric.trim())
+              ? m.matchesKnownMetric.trim()
+              : canonicalMetric(m.header),
           })),
           notes: output.notes || undefined,
         },
       };
+      // A claim that does not name a recorded key is the event worth seeing:
+      // silently falling back is right, but it is also how the invented keys
+      // got in unnoticed, and a model matching nothing on a sheet means the
+      // rename detection is not working on it.
+      const unmatched = output.metrics
+        .map((m) => m.matchesKnownMetric.trim())
+        .filter((k) => k && !knownKeys.has(k));
+      if (unmatched.length > 0) {
+        console.warn(
+          `[parseSchedule] sheet "${preview.name}": ${unmatched.length} claimed ` +
+            `match(es) name no recorded metric and were keyed from the header instead: ` +
+            [...new Set(unmatched)].slice(0, 5).map((k) => JSON.stringify(k)).join(", ")
+        );
+      }
       // Logged on success too: sizing a cap needs the distribution, not just
       // the failures, and this is the only place the number exists.
       console.log(
