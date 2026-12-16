@@ -1245,6 +1245,9 @@ console.log("A fuel and segment the mapping did not relay:");
   check("the message names the rows the mapping asked for",
     problems.some((x) => /dimensionRows named .*fuel=row 4.*customerType=row 4/.test(x)),
     JSON.stringify(problems));
+  check("and quotes both columns' own headers, so a reader can tell whether the sheet repeats one measure or two were given one key",
+    problems.some((x) => /B is "Concessions", Y is "Concessions"/.test(x)),
+    JSON.stringify(problems));
   check("and names the row that does distinguish the two columns",
     problems.some((x) => /Distinguished by row 3 \("Electricity" vs "Gas"\)/.test(x)),
     JSON.stringify(problems));
