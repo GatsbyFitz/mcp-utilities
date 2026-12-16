@@ -392,7 +392,10 @@ export function mappingProblems(sheet: SheetLike, mapping: SheetMapping): string
   // metric across five columns is the normal shape and only a repeat *within*
   // one quarter is a collision. Annual columns are left out because
   // `extractRows` drops them before anything is written.
-  const claimed = new Map<string, string>();
+  // The colliding columns' own headers, because the key alone cannot say
+  // whether the sheet really repeats one measure across groups or whether two
+  // different measures were handed the same key. Those need opposite fixes.
+  const claimed = new Map<string, { column: string; raw: string }>();
   const firstMapped = mapping.metrics.reduce(
     (lowest, entry) =>
       COLUMN.test(entry.column ?? "") && columnIndex(entry.column) < columnIndex(lowest)
@@ -425,8 +428,10 @@ export function mappingProblems(sheet: SheetLike, mapping: SheetMapping): string
         ].join("|")
       : "";
     const key = `${entry.metric}@${period}@${group}`;
-    const prior = claimed.get(key);
-    if (prior) {
+    const claim = claimed.get(key);
+    if (claim) {
+      const prior = claim.column;
+      const priorRaw = claim.raw;
       // What the mapping read, and what the sheet holds, are different
       // questions, and this message only ever answered the first. A rejection
       // reading "in Residential Residential" says the resolved group was the
@@ -448,29 +453,46 @@ export function mappingProblems(sheet: SheetLike, mapping: SheetMapping): string
             .map((k) => `${k}=row ${mapping.dimensionRows?.[k]}`)
             .join(", ")
         : "";
+      //
+      // Two things that reading cost a whole release to learn. A row that
+      // labels only the *second* group — blank over the first block, "Gas"
+      // over the next — is the commonest shape `dimensionRows` exists for,
+      // and requiring both sides to be non-empty reported it as nothing to
+      // name. And where no row differs, "nothing tells them apart" still does
+      // not say whether the rows above are blank or uniformly labelled: the
+      // first means the dimension is absent from the sheet, the second that
+      // it is stated outside the mapped columns. So every row above the
+      // metrics is accounted for, as a difference or as what both columns
+      // carry.
       const distinguishing: string[] = [];
+      const shared: string[] = [];
       for (let r = 1; r < mapping.metricRow; r++) {
         const left = columnGroupLabel(sheet, r, prior, firstMapped);
         const right = columnGroupLabel(sheet, r, entry.column, firstMapped);
-        if (left && right && left !== right) {
-          distinguishing.push(`row ${r} (${JSON.stringify(left)} vs ${JSON.stringify(right)})`);
+        const show = (v: string | null) => (v ? JSON.stringify(v) : "blank");
+        if (left !== right) {
+          distinguishing.push(`row ${r} (${show(left)} vs ${show(right)})`);
+        } else {
+          shared.push(`row ${r}=${show(left)}`);
         }
       }
       problems.push(
         `columns ${prior} and ${entry.column} both map to metric ${JSON.stringify(entry.metric)}` +
+          ` (${prior} is ${JSON.stringify(priorRaw)}, ${entry.column} is ${JSON.stringify(entry.raw)})` +
           (period ? ` for ${period}` : "") +
           (group.replace(/\|/g, "") ? ` in ${group.replace(/\|+/g, " ").trim()}` : "") +
           " — one would silently overwrite the other" +
           (namedRows ? `. dimensionRows named ${namedRows}` : "") +
           (distinguishing.length
             ? `. Distinguished by ${distinguishing.join(", ")}`
-            : `. No header row above row ${mapping.metricRow} tells them apart`) +
+            : `. No header row above row ${mapping.metricRow} tells them apart` +
+              (shared.length ? ` (both carry ${shared.join(", ")})` : "")) +
           (mapping.dimensionRows
             ? ""
             : ". If a header row above distinguishes these column groups, name it in dimensionRows")
       );
     } else {
-      claimed.set(key, entry.column);
+      claimed.set(key, { column: entry.column, raw: entry.raw });
     }
   }
 

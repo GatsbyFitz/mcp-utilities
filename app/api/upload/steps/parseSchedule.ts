@@ -101,6 +101,30 @@ const INFERENCE_TIMEOUT_MS = 75_000;
 const PREVIEW_ROWS = 30;
 /** Columns scanned. AER schedules are wide but not this wide. */
 const PREVIEW_COLUMNS = 40;
+/**
+ * How much of one cell the model is shown, and it was 80, which is what cost
+ * Schedule 4 eleven of its fifteen sheets on every release.
+ *
+ * Hardship headers are sentences, and the words that tell two of them apart
+ * are at the end: "Number of customers who successfully completed the
+ * hardship program in the previous quarter" and the same sentence ending "in
+ * the previous 12 months" are identical for their first eighty characters. Cut
+ * there, the model is shown one string twice, returns two entries carrying it,
+ * and `canonicalMetric` keys both the same — a guaranteed observation-key
+ * collision that `mappingProblems` then refuses, costing the whole sheet.
+ *
+ * The rejections said so once the colliding columns' own headers were quoted:
+ * `B is "Number of  customers who successfully completed the hardship program
+ * in the prev", N is` the same, each exactly eighty characters and cut
+ * mid-word. Nothing was wrong with the sheet or with the model — the preview
+ * had already thrown the distinguishing words away. Three readings of this
+ * failure blamed the sheet's structure instead.
+ *
+ * 200 because that clears every header in Schedules 2, 3 and 4 with room, and
+ * only cells longer than 80 characters grow at all — on these workbooks that
+ * is the header rows and the notes page, not the data.
+ */
+const PREVIEW_CELL_CHARS = 200;
 
 export interface SheetPreview {
   name: string;
@@ -180,7 +204,7 @@ export async function readSheetPreviews(blobUrl: string): Promise<SheetPreview[]
         const letter = columnLetter(c);
         const value = sheet.cell(row, letter);
         if (value !== null && String(value).trim()) {
-          cells.push(`${letter}: ${String(value).trim().slice(0, 80)}`);
+          cells.push(`${letter}: ${String(value).trim().slice(0, PREVIEW_CELL_CHARS)}`);
         }
       }
       if (cells.length > 0) lines.push(`row ${row} | ${cells.join(" | ")}`);
@@ -344,6 +368,22 @@ export async function inferMappings(
   "use step";
 
   const known = (await knownMetrics(schedule)).map((m) => ({ metric: m.metric, aliases: m.aliases }));
+  // `matchesKnownMetric` was trusted verbatim, and it is a free-form string
+  // from a model. Two things followed, both visible in the Schedule 4 logs.
+  // Keys cut off mid-word entered the vocabulary —
+  // `…_hardship_program_in_the_prev`, `…_completed_the_hardship_progra` —
+  // which `canonicalMetric` cannot produce, since it truncates at 120 and
+  // these are shorter. And two *different* headers can be handed the same
+  // invented key, which is a guaranteed observation-key collision that
+  // `mappingProblems` then refuses, costing the whole sheet: Schedule 4 loses
+  // 11 of 15 and Schedule 3 up to 9 of 28 that way.
+  //
+  // The field's entire purpose is to point at a key that already exists, so
+  // anything not on the list is not a match — it is a new metric, and a new
+  // metric's key is `canonicalMetric(header)`, which is derived from the
+  // header and so cannot collapse two different headers onto one key. The
+  // rename path is untouched: a real match still keeps the existing key.
+  const knownKeys = new Set(known.map((k) => k.metric));
 
   // ---------------------------------------------------------------------
   // One call per sheet, fanned out — not a sequential loop
@@ -448,11 +488,27 @@ export async function inferMappings(
             raw: m.header.trim(),
             // A matched rename keeps the existing key; anything else gets its
             // own, derived from the header.
-            metric: m.matchesKnownMetric.trim() || canonicalMetric(m.header),
+            metric: knownKeys.has(m.matchesKnownMetric.trim())
+              ? m.matchesKnownMetric.trim()
+              : canonicalMetric(m.header),
           })),
           notes: output.notes || undefined,
         },
       };
+      // A claim that does not name a recorded key is the event worth seeing:
+      // silently falling back is right, but it is also how the invented keys
+      // got in unnoticed, and a model matching nothing on a sheet means the
+      // rename detection is not working on it.
+      const unmatched = output.metrics
+        .map((m) => m.matchesKnownMetric.trim())
+        .filter((k) => k && !knownKeys.has(k));
+      if (unmatched.length > 0) {
+        console.warn(
+          `[parseSchedule] sheet "${preview.name}": ${unmatched.length} claimed ` +
+            `match(es) name no recorded metric and were keyed from the header instead: ` +
+            [...new Set(unmatched)].slice(0, 5).map((k) => JSON.stringify(k)).join(", ")
+        );
+      }
       // Logged on success too: sizing a cap needs the distribution, not just
       // the failures, and this is the only place the number exists.
       console.log(
@@ -508,6 +564,39 @@ export async function inferMappings(
         : "")
   );
   return { mappings, definitions, inferenceFailed };
+}
+
+/**
+ * The rows above a sheet's data, verbatim, for a rejected mapping.
+ *
+ * `mappingProblems` can name the rows it compared and what they resolved to,
+ * but not what the sheet actually looks like — and a message that names what
+ * the code did cannot distinguish a bug from a limit. Bounded to the header
+ * region and to the preview's column span, so it stays readable in a log.
+ */
+function headerRegion(sheet: SheetLike, mapping: SheetMapping): string {
+  const named = mapping.dimensionRows ?? {};
+  const last =
+    Math.max(
+      mapping.metricRow,
+      mapping.periodRow,
+      named.jurisdiction ?? 0,
+      named.fuel ?? 0,
+      named.customerType ?? 0
+    ) + 1;
+  const lines: string[] = [];
+  for (let row = 1; row <= Math.min(last, PREVIEW_ROWS); row++) {
+    const cells: string[] = [];
+    for (let c = 1; c <= PREVIEW_COLUMNS; c++) {
+      const letter = columnLetter(c);
+      const value = sheet.cell(row, letter);
+      if (value !== null && String(value).trim()) {
+        cells.push(`${letter}: ${String(value).trim().slice(0, PREVIEW_CELL_CHARS)}`);
+      }
+    }
+    if (cells.length > 0) lines.push(`  row ${row} | ${cells.join(" | ")}`);
+  }
+  return lines.join("\n");
 }
 
 /**
@@ -581,6 +670,14 @@ export async function extractAndStore(
     const problems = mappingProblems(sheet, mapping);
     if (problems.length > 0) {
       console.warn(`[parseSchedule] sheet "${sheetName}" mapping rejected: ${problems.join("; ")}`);
+      // And the sheet's own header region alongside the refusal, because four
+      // readings of this failure in a row were stories about a workbook nobody
+      // could open. The rejection says what the mapping resolved to; this says
+      // what the cells hold. Only on a rejection, and only the rows above the
+      // data, so it costs nothing on a healthy run.
+      console.warn(
+        `[parseSchedule] sheet "${sheetName}" header region:\n${headerRegion(sheet, mapping)}`
+      );
       skipped.push(`${sheetName} (${problems[0]})`);
       continue;
     }
