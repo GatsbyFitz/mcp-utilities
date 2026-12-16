@@ -567,6 +567,39 @@ export async function inferMappings(
 }
 
 /**
+ * The rows above a sheet's data, verbatim, for a rejected mapping.
+ *
+ * `mappingProblems` can name the rows it compared and what they resolved to,
+ * but not what the sheet actually looks like — and a message that names what
+ * the code did cannot distinguish a bug from a limit. Bounded to the header
+ * region and to the preview's column span, so it stays readable in a log.
+ */
+function headerRegion(sheet: SheetLike, mapping: SheetMapping): string {
+  const named = mapping.dimensionRows ?? {};
+  const last =
+    Math.max(
+      mapping.metricRow,
+      mapping.periodRow,
+      named.jurisdiction ?? 0,
+      named.fuel ?? 0,
+      named.customerType ?? 0
+    ) + 1;
+  const lines: string[] = [];
+  for (let row = 1; row <= Math.min(last, PREVIEW_ROWS); row++) {
+    const cells: string[] = [];
+    for (let c = 1; c <= PREVIEW_COLUMNS; c++) {
+      const letter = columnLetter(c);
+      const value = sheet.cell(row, letter);
+      if (value !== null && String(value).trim()) {
+        cells.push(`${letter}: ${String(value).trim().slice(0, PREVIEW_CELL_CHARS)}`);
+      }
+    }
+    if (cells.length > 0) lines.push(`  row ${row} | ${cells.join(" | ")}`);
+  }
+  return lines.join("\n");
+}
+
+/**
  * Step 3: read the cells those mappings name, and store them.
  *
  * Re-opens the workbook rather than receiving it, the same reason extractGraph
@@ -637,6 +670,14 @@ export async function extractAndStore(
     const problems = mappingProblems(sheet, mapping);
     if (problems.length > 0) {
       console.warn(`[parseSchedule] sheet "${sheetName}" mapping rejected: ${problems.join("; ")}`);
+      // And the sheet's own header region alongside the refusal, because four
+      // readings of this failure in a row were stories about a workbook nobody
+      // could open. The rejection says what the mapping resolved to; this says
+      // what the cells hold. Only on a rejection, and only the rows above the
+      // data, so it costs nothing on a healthy run.
+      console.warn(
+        `[parseSchedule] sheet "${sheetName}" header region:\n${headerRegion(sheet, mapping)}`
+      );
       skipped.push(`${sheetName} (${problems[0]})`);
       continue;
     }
