@@ -36,6 +36,13 @@
  *      `pendingDuplicateAction` precisely so a pure check can reach it — the
  *      rest of that branch is control flow in the tool body, which this file
  *      cannot see.
+ *   6. **A claim left by a dead run is not "already ingesting".** The
+ *      concurrency guard refuses a second caller by colliding on
+ *      `ingestion_runs`' primary key, and nothing clears that row on failure —
+ *      so the refusal claimed a document was on its way for as long as the row
+ *      stood, while `ingestion_status` read the same row and said the run had
+ *      failed. `claimState` is the reconciliation, and like the one above it is
+ *      pure so that this file can reach it.
  */
 import {
   AUTO_INGEST_HOSTS,
@@ -50,7 +57,7 @@ import {
 } from "@/lib/documentRequests";
 import { MARKDOWN_MODEL, maxInlinePdfBytes } from "@/lib/models";
 import { MAX_UPLOAD_BYTES } from "@/lib/upload";
-import { ingestionVerdict } from "@/lib/ingestSteps";
+import { claimState, ingestionVerdict } from "@/lib/ingestSteps";
 import {
   DocumentFetchError,
   describeFetchFailure,
@@ -358,6 +365,62 @@ check(
   ["resolve", "fill", "refuse"].includes(pendingDuplicateAction(AER_PDF, AER_PDF)) &&
     ["resolve", "fill", "refuse"].includes(pendingDuplicateAction(null, AER_PDF)) &&
     ["resolve", "fill", "refuse"].includes(pendingDuplicateAction("x", AER_PDF))
+);
+
+// ---------------------------------------------------------------------------
+console.log("\nWhat does an existing claim row mean?");
+// ---------------------------------------------------------------------------
+// The guard is right to refuse a second run over one document. What it got
+// wrong was the sentence: nothing deletes a claim when a run dies, so "already
+// being ingested" outlived every run that failed. Two tools read the one row
+// and gave opposite answers; this is the half that decides which is true.
+
+check(
+  "a running run is a live claim, and refusing a second one is correct",
+  claimState({ status: "running" }) === "running"
+);
+check(
+  "a pending run counts as live too",
+  claimState({ status: "pending" }) === "running",
+  "it is about to write; a takeover here is the collision the guard exists to stop"
+);
+check(
+  "a failed run is stopped, not in flight",
+  claimState({ status: "failed" }) === "stopped",
+  "this is the regression: it used to report the document as on its way"
+);
+check(
+  "a cancelled run is stopped as well",
+  claimState({ status: "cancelled" }) === "stopped"
+);
+check(
+  "a completed run leaves a leftover row, not a claim",
+  claimState({ status: "completed" }) === "finished",
+  "clearIngestionRun is best-effort, so the row can outlive the document"
+);
+check(
+  "a run the runtime has forgotten is unknown, not stopped",
+  claimState({ status: "unknown" }) === "unknown",
+  "a long-finished success and a run that died are indistinguishable once aged out"
+);
+check(
+  "no progress at all is unknown, not a licence to proceed",
+  claimState(null) === "unknown",
+  "a row with no run id, or a progress read that failed, means this app cannot tell"
+);
+check(
+  "every run status the runtime reports lands in one of the four states",
+  ["pending", "running", "completed", "failed", "cancelled", "unknown"].every((status) =>
+    ["running", "finished", "stopped", "unknown"].includes(claimState({ status }))
+  ),
+  "the statuses are IngestRunStatus in full — a new one must be classified, not defaulted"
+);
+check(
+  "only a live run is ever called live",
+  ["failed", "cancelled", "completed", "unknown"].every(
+    (status) => claimState({ status }) !== "running"
+  ),
+  "the refusal's text is built from this, so a wrong 'running' is a false claim"
 );
 
 console.log(

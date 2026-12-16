@@ -36,10 +36,13 @@ import { ingestPdf } from "@/app/api/upload/workflow";
 import {
   attachRun,
   beginIngestionRun,
+  getIncompleteIngestion,
   isConcurrentIngestion,
   isMissingIngestionRunsTable,
   MISSING_INGESTION_RUNS_MESSAGE,
 } from "@/lib/ingestionRuns";
+import { claimState } from "@/lib/ingestSteps";
+import { readRunProgress } from "@/lib/runProgress";
 import { del } from "@vercel/blob";
 
 /**
@@ -447,22 +450,91 @@ export function registerRequestDocumentTool(server: McpServer): void {
                     cleanup
                   )
                 );
+                // The row this collided with is not necessarily a live run.
+                // Nothing clears a claim on failure, so this refusal used to
+                // tell every later caller the document was "already being
+                // ingested" forever. Ask the runtime what became of the run
+                // the row names before saying anything about it — see
+                // `claimState`.
+                const held = await getIncompleteIngestion(uploaded.fileName).catch(
+                  (lookup: unknown) => {
+                    console.warn(
+                      `[request_document] could not read the claim on ${uploaded.fileName}:`,
+                      lookup
+                    );
+                    return null;
+                  }
+                );
+                const heldRunId = held?.runId ?? null;
+                const heldProgress = heldRunId
+                  ? await readRunProgress(heldRunId).catch((lookup: unknown) => {
+                      console.warn(
+                        `[request_document] could not read run ${heldRunId}:`,
+                        lookup
+                      );
+                      return null;
+                    })
+                  : null;
+                const state = claimState(heldProgress);
+
+                const since = held ? ` The claim has stood since ${held.updatedAt}.` : "";
+                // Worth saying explicitly: it decides whether finishing the run
+                // re-pays for the Sonnet parse, and it is the reason a stale
+                // claim is not simply taken over and overwritten.
+                const banked = held?.markdownUrl
+                  ? ` Its PDF→Markdown parse is already banked, so finishing that run ` +
+                    `does not re-parse the PDF.`
+                  : "";
+                const stopped =
+                  heldProgress?.failedStepLabel
+                    ? `failed at ${heldProgress.failedStepLabel}`
+                    : heldProgress?.status === "cancelled"
+                      ? "was cancelled"
+                      : "stopped";
+
+                const explanation: Record<typeof state, string> = {
+                  running:
+                    `"${uploaded.fileName}" is already being ingested by a run in ` +
+                    `flight${heldProgress?.currentStepLabel ? ` (${heldProgress.currentStepLabel})` : ""}, ` +
+                    `so this call started nothing. Call ingestion_status with that file ` +
+                    `name to see how it is doing.`,
+                  stopped:
+                    `"${uploaded.fileName}" is claimed by a run that ${stopped}, and that ` +
+                    `claim is what stopped this call — nothing is in flight and nothing ` +
+                    `was started, so do not report the document as on its way.${since}` +
+                    `${banked} Auto-ingest cannot clear the claim; finishing or ` +
+                    `discarding that run is a signed-in operator's action on the ` +
+                    `upload page.`,
+                  finished:
+                    `"${uploaded.fileName}" is claimed by a run that completed, so the ` +
+                    `claim row is a leftover rather than work in flight — the delete ` +
+                    `that clears it is best-effort.${since} Call ingestion_status with ` +
+                    `that file name to see whether the document is actually searchable.`,
+                  unknown:
+                    `"${uploaded.fileName}" is claimed, but this app cannot account for ` +
+                    `the run that claimed it: ${heldRunId ? "the workflow runtime has forgotten that run" : "the row names no run"}. ` +
+                    `It may be stranded rather than running, so do not report the ` +
+                    `document as on its way.${since}${banked} Call ingestion_status with ` +
+                    `that file name, which reads the stores rather than the runtime.`,
+                };
+
                 return {
-                  content: [
-                    {
-                      type: "text" as const,
-                      text:
-                        `"${uploaded.fileName}" is already being ingested by another ` +
-                        `run, so this call started nothing. Call ingestion_status with ` +
-                        `that file name to see how the run in flight is doing.`,
-                    },
-                  ],
+                  content: [{ type: "text" as const, text: explanation[state] }],
                   structuredContent: {
                     created: false,
-                    reason: "already-ingesting",
+                    reason:
+                      state === "running" ? "already-ingesting" : `claim-held-${state}`,
                     title: trimmed,
                     sourceUrl: url,
                     fileName: uploaded.fileName,
+                    claim: {
+                      state,
+                      runId: heldRunId,
+                      runStatus: heldProgress?.status ?? null,
+                      failedStepLabel: heldProgress?.failedStepLabel ?? null,
+                      resumable: held ? held.markdownUrl !== null : null,
+                      heldSince: held?.updatedAt ?? null,
+                    },
                   },
                 };
               }
