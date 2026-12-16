@@ -151,6 +151,63 @@ export function isTerminalRunStatus(status: IngestRunStatus): boolean {
   return TERMINAL_RUN_STATUSES.includes(status);
 }
 
+// ---------------------------------------------------------------------------
+// What does an existing claim row actually mean?
+// ---------------------------------------------------------------------------
+// `ingestion_runs`' primary key is the concurrency guard: a second caller
+// naming one document collides and is refused. The guard is right, but the
+// refusal used to assume the row it collided with belonged to a *live* run,
+// and nothing clears a row on failure — `clearIngestionRun` runs only from a
+// successful `recordUpload`. So a run that died left a claim that never
+// expires, and the refusal told the next caller the document "is already being
+// ingested" forever.
+//
+// That is the dangerous direction, the same one as the double-counted
+// jurisdiction: not a visible gap, but a confident claim that the document is
+// on its way. `ingestion_status`, reading the same row, said the run had
+// failed — two tools, one row, opposite answers, and the one a model is told
+// to trust was the wrong one.
+//
+// The row names its run, and the runtime knows what became of it, so the
+// question is answerable rather than guessable. This is the pure half of that
+// answer; the caller supplies the progress.
+
+export type ClaimState =
+  /** A run is in flight. Refusing a second one is correct. */
+  | "running"
+  /** The named run finished. The row is a leftover — the delete is best-effort. */
+  | "finished"
+  /** The run failed or was cancelled. Nothing is coming; do not imply otherwise. */
+  | "stopped"
+  /** No run id on the row, or the runtime has forgotten it. Cannot tell. */
+  | "unknown";
+
+/**
+ * Classifies the claim a caller just collided with.
+ *
+ * Pass null when the row carries no run id, or when the progress read failed —
+ * both mean the same thing here, which is that this app does not know. Note
+ * `status: "unknown"` is also that case and not a stopped run: the runtime
+ * ages runs out, so a long-finished success and a run that died five minutes
+ * ago are indistinguishable once it has forgotten them.
+ */
+export function claimState(
+  progress: Pick<IngestRunProgress, "status"> | null
+): ClaimState {
+  if (progress === null) return "unknown";
+  switch (progress.status) {
+    case "unknown":
+      return "unknown";
+    case "completed":
+      return "finished";
+    case "failed":
+    case "cancelled":
+      return "stopped";
+    default:
+      return "running";
+  }
+}
+
 export interface IngestStepProgress {
   name: string;
   label: string;

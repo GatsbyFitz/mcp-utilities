@@ -131,6 +131,45 @@ row looking like an ordinary unreviewed request. Only the `INSERT` is gated — 
 tool says the failure was *not* recorded rather than implying a review will
 happen.
 
+**And a claim left by a dead run is not a run in flight.** The claim above
+closed the concurrency hole and opened a smaller one, found by trying to
+recover a real run. Nothing deletes an `ingestion_runs` row when a run fails —
+`clearIngestionRun` is called only from a successful `recordUpload` — so the
+row a dead run leaves behind is, to `isConcurrentIngestion`, indistinguishable
+from a live claim, and it never expires. `wrun_01M9WP56Q87RGM57W7B362C83A`
+failed at `extractGraph` in an Aura outage after banking its Markdown, and
+`request_document` then reported that document as *already being ingested*
+while `ingestion_status`, reading the same row, reported the run failed at
+"Extracting graph" and resumable. Two tools, one row, opposite answers, and the
+one a model is told to trust was the wrong one. Note the direction, which is
+the dangerous one: not a visible gap but a confident claim that the document is
+on its way.
+
+The row names its run and the runtime knows what became of it, so
+`claimState` in [lib/ingestSteps.ts](../../lib/ingestSteps.ts) asks rather than
+assumes, and the refusal says which of the four it is. `unknown` is a state of
+its own because a run the runtime has aged out could be either — a long-ago
+success or something that died five minutes ago — and "I cannot tell" is the
+only answer that is right both ways.
+
+**It does not take the claim over on a timer**, which is the obvious next move
+and is wrong twice. A stale row's `markdown_url` is the banked parse, the one
+thing that makes the run finishable without re-paying for Sonnet, and a
+takeover overwrites exactly that — the rows eligible for takeover are the ones
+worth keeping. And the bound would have to exceed the longest a healthy run can
+sit between writes, which is the `createMarkdown` gap: the same parse that has
+no `abortSignal`, no `maxRetries` override and no elapsed-time log, so there is
+no distribution to size a bound against. This repository already paid for that
+lesson on `INFERENCE_TIMEOUT_MS` — size a cap from a measurement, not from
+feel, and an instrument that averages over retries cannot measure what you are
+retrying. Bound the parse first; a takeover after that is an arithmetic
+question rather than a guess.
+
+So the document stays claimed until an operator finishes or discards the run on
+the upload page. That is a real limit and the tool now states it, which is the
+whole of the fix: a caller that is told a run stopped can say so, while one
+told the document is on its way cannot.
+
 ## Fetching by URL is the same fetcher
 
 A document the server fetches itself — an approved `request_document`, or an
