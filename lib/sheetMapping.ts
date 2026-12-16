@@ -427,11 +427,44 @@ export function mappingProblems(sheet: SheetLike, mapping: SheetMapping): string
     const key = `${entry.metric}@${period}@${group}`;
     const prior = claimed.get(key);
     if (prior) {
+      // What the mapping read, and what the sheet holds, are different
+      // questions, and this message only ever answered the first. A rejection
+      // reading "in Residential Residential" says the resolved group was the
+      // same for both columns; it does not say whether that is because the
+      // model named one header row twice, or because no row above tells the
+      // two columns apart at all. Those call for opposite responses — fix the
+      // mapping, or accept that the columns really are one series — and from
+      // the message alone they are indistinguishable. Three separate attempts
+      // to diagnose Schedule 3 and 4's rejected sheets stalled there.
+      //
+      // So the rejection now names the rows the mapping asked for, and every
+      // header row above the metrics whose carried-forward label actually
+      // differs between the two columns. A row listed is a candidate for
+      // `dimensionRows`; none listed is the sheet saying there is nothing to
+      // name, and the collision is real.
+      const namedRows = mapping.dimensionRows
+        ? (["jurisdiction", "fuel", "customerType"] as const)
+            .filter((k) => mapping.dimensionRows?.[k])
+            .map((k) => `${k}=row ${mapping.dimensionRows?.[k]}`)
+            .join(", ")
+        : "";
+      const distinguishing: string[] = [];
+      for (let r = 1; r < mapping.metricRow; r++) {
+        const left = columnGroupLabel(sheet, r, prior, firstMapped);
+        const right = columnGroupLabel(sheet, r, entry.column, firstMapped);
+        if (left && right && left !== right) {
+          distinguishing.push(`row ${r} (${JSON.stringify(left)} vs ${JSON.stringify(right)})`);
+        }
+      }
       problems.push(
         `columns ${prior} and ${entry.column} both map to metric ${JSON.stringify(entry.metric)}` +
           (period ? ` for ${period}` : "") +
           (group.replace(/\|/g, "") ? ` in ${group.replace(/\|+/g, " ").trim()}` : "") +
           " — one would silently overwrite the other" +
+          (namedRows ? `. dimensionRows named ${namedRows}` : "") +
+          (distinguishing.length
+            ? `. Distinguished by ${distinguishing.join(", ")}`
+            : `. No header row above row ${mapping.metricRow} tells them apart`) +
           (mapping.dimensionRows
             ? ""
             : ". If a header row above distinguishes these column groups, name it in dimensionRows")
