@@ -101,6 +101,30 @@ const INFERENCE_TIMEOUT_MS = 75_000;
 const PREVIEW_ROWS = 30;
 /** Columns scanned. AER schedules are wide but not this wide. */
 const PREVIEW_COLUMNS = 40;
+/**
+ * How much of one cell the model is shown, and it was 80, which is what cost
+ * Schedule 4 eleven of its fifteen sheets on every release.
+ *
+ * Hardship headers are sentences, and the words that tell two of them apart
+ * are at the end: "Number of customers who successfully completed the
+ * hardship program in the previous quarter" and the same sentence ending "in
+ * the previous 12 months" are identical for their first eighty characters. Cut
+ * there, the model is shown one string twice, returns two entries carrying it,
+ * and `canonicalMetric` keys both the same — a guaranteed observation-key
+ * collision that `mappingProblems` then refuses, costing the whole sheet.
+ *
+ * The rejections said so once the colliding columns' own headers were quoted:
+ * `B is "Number of  customers who successfully completed the hardship program
+ * in the prev", N is` the same, each exactly eighty characters and cut
+ * mid-word. Nothing was wrong with the sheet or with the model — the preview
+ * had already thrown the distinguishing words away. Three readings of this
+ * failure blamed the sheet's structure instead.
+ *
+ * 200 because that clears every header in Schedules 2, 3 and 4 with room, and
+ * only cells longer than 80 characters grow at all — on these workbooks that
+ * is the header rows and the notes page, not the data.
+ */
+const PREVIEW_CELL_CHARS = 200;
 
 export interface SheetPreview {
   name: string;
@@ -180,7 +204,7 @@ export async function readSheetPreviews(blobUrl: string): Promise<SheetPreview[]
         const letter = columnLetter(c);
         const value = sheet.cell(row, letter);
         if (value !== null && String(value).trim()) {
-          cells.push(`${letter}: ${String(value).trim().slice(0, 80)}`);
+          cells.push(`${letter}: ${String(value).trim().slice(0, PREVIEW_CELL_CHARS)}`);
         }
       }
       if (cells.length > 0) lines.push(`row ${row} | ${cells.join(" | ")}`);

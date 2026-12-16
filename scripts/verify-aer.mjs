@@ -1268,6 +1268,29 @@ console.log("A fuel and segment the mapping did not relay:");
     JSON.stringify(flat));
   check("and claims no candidate row",
     !flat.some((x) => /Distinguished by/.test(x)), JSON.stringify(flat));
+  // "Nothing tells them apart" is two different sheets: one whose rows above
+  // are blank, and one that labels both columns the same. The first says the
+  // dimension is absent, the second that it is stated somewhere the carry
+  // cannot see. Both were reported with the same sentence.
+  check("and says what the rows above actually carry",
+    flat.some((x) => /both carry row 1=blank, row 2=blank, row 3="Electricity", row 4="Residential"/.test(x)),
+    JSON.stringify(flat));
+
+  // The commonest real shape, and the one the first version of this
+  // diagnostic reported as nothing to name: the header row labels only the
+  // second group and leaves the first blank. Requiring both sides to be
+  // non-empty hid exactly the row a reader needed.
+  const labelsSecondOnly = sheetOf("Hardship concessions", {
+    A3: "Q4 2022-23 to Q4 2023-24", Y3: "Gas",
+    A4: "National", B4: "Residential", Y4: "Residential",
+    A5: "Concessions", B5: "Concessions", Y5: "Concessions",
+    A6: "Retailer", B6: "Q4 2022-23", Y6: "Q4 2022-23",
+    A7: "AGL", B7: 11842, Y7: 1158,
+  }, 7);
+  const oneSided = mappingProblems(labelsSecondOnly, sameRowTwice);
+  check("a row that labels only the second group is still named",
+    oneSided.some((x) => /Distinguished by row 3 \(blank vs "Gas"\)/.test(x)),
+    JSON.stringify(oneSided));
 
   // A mapping that names the right row is still accepted — the diagnostic
   // must not change which sheets pass.
