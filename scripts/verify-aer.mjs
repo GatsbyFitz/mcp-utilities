@@ -1203,5 +1203,76 @@ console.log("A fuel and segment the mapping did not relay:");
     JSON.stringify(call({ totalCount: 1, unknownCount: 1, totalValue: 50, unknownValue: 50 })));
 }
 
+// ---------------------------------------------------------------------------
+// A refused sheet has to say whether a header row would have saved it
+// ---------------------------------------------------------------------------
+// Schedule 4 loses 11 of its 15 sheets on every release and Schedule 3 up to
+// 9 of 28, nearly all to this one rejection. Its message named the group the
+// mapping *resolved* — "in Residential Residential" — and so answered the
+// wrong question: that text is identical whether the model named one header
+// row twice and missed the row that matters, or whether no row above tells
+// the two columns apart and they genuinely are one series. The first is a
+// mapping to fix, the second is a sheet to accept, and three attempts at
+// diagnosis stalled because the log could not tell them apart.
+{
+  console.log("\na refused sheet names the row that would tell the columns apart");
+
+  // Two fuels across column groups, which row 3 states and row 4 does not.
+  // The mapping names row 4 for both fuel and segment, so B and Y resolve to
+  // the same group and collide — the Schedule 4 shape exactly.
+  const cells = {
+    A3: "Q4 2022-23 to Q4 2023-24", B3: "Electricity", Y3: "Gas",
+    A4: "National", B4: "Residential", Y4: "Residential",
+    A5: "Concessions", B5: "Concessions",  Y5: "Concessions",
+    A6: "Retailer", B6: "Q4 2022-23", Y6: "Q4 2022-23",
+    A7: "AGL", B7: 11842, Y7: 1158,
+  };
+  const sheet = sheetOf("Hardship concessions", cells, 7);
+  const sameRowTwice = {
+    metricRow: 5,
+    periodRow: 6,
+    dimensions: { retailer: "A" },
+    sheetDimensions: {},
+    dimensionRows: { fuel: 4, customerType: 4 },
+    metrics: [
+      { column: "B", raw: "Concessions", metric: "concessions" },
+      { column: "Y", raw: "Concessions", metric: "concessions" },
+    ],
+  };
+  const problems = mappingProblems(sheet, sameRowTwice);
+  check("the collision is still refused",
+    problems.some((x) => /both map to metric/.test(x)), JSON.stringify(problems));
+  check("the message names the rows the mapping asked for",
+    problems.some((x) => /dimensionRows named .*fuel=row 4.*customerType=row 4/.test(x)),
+    JSON.stringify(problems));
+  check("and names the row that does distinguish the two columns",
+    problems.some((x) => /Distinguished by row 3 \("Electricity" vs "Gas"\)/.test(x)),
+    JSON.stringify(problems));
+
+  // The opposite case, which must read differently: nothing above the metrics
+  // separates the columns, so there is no row to name and the collision is
+  // real. Reporting a candidate row here would send the next fix chasing one.
+  const noSuchRow = sheetOf("Hardship concessions", {
+    A3: "Q4 2022-23 to Q4 2023-24", B3: "Electricity", Y3: "Electricity",
+    A4: "National", B4: "Residential", Y4: "Residential",
+    A5: "Concessions", B5: "Concessions", Y5: "Concessions",
+    A6: "Retailer", B6: "Q4 2022-23", Y6: "Q4 2022-23",
+    A7: "AGL", B7: 11842, Y7: 1158,
+  }, 7);
+  const flat = mappingProblems(noSuchRow, sameRowTwice);
+  check("a sheet with no distinguishing row says so instead",
+    flat.some((x) => /No header row above row 5 tells them apart/.test(x)),
+    JSON.stringify(flat));
+  check("and claims no candidate row",
+    !flat.some((x) => /Distinguished by/.test(x)), JSON.stringify(flat));
+
+  // A mapping that names the right row is still accepted — the diagnostic
+  // must not change which sheets pass.
+  const correct = { ...sameRowTwice, dimensionRows: { fuel: 3, customerType: 4 } };
+  check("naming the distinguishing row makes the sheet readable again",
+    !mappingProblems(sheet, correct).some((x) => /both map to metric/.test(x)),
+    JSON.stringify(mappingProblems(sheet, correct)));
+}
+
 console.log(failures === 0 ? "\nAll AER parsing checks passed." : `\n${failures} check(s) failed.`);
 process.exit(failures === 0 ? 0 : 1);
