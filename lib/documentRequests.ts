@@ -308,6 +308,125 @@ export function matchPendingRequest<T extends { title: string; sourceUrl: string
   );
 }
 
+// ---------------------------------------------------------------------------
+// Which indexed document is the one being asked about
+// ---------------------------------------------------------------------------
+// `ingestion_status` answers "did *my* document land", and it was answering it
+// with a sibling's row. Measured on the deployed tool, queried by run id
+// `wrun_01MA0H71THJG80DNQC8WKJDY3W` — State of the energy market 2025,
+// Chapter 3 — and reproduced byte-identically on two polls 90 seconds apart:
+//
+//   runs[0]:   0/9, "Converting to Markdown", running, error null
+//   documents: [{ fileName: "State of the energy market 2025 - Chapter 6 -
+//                            Retail energy markets and energy consumers.pdf",
+//                 chunks: 46, figures: 23,
+//                 verdict: "complete",
+//                 because: "46 chunks and 23 figures are indexed" }]
+//
+// Chapter 3 had produced nothing — it was still in its first step. Chapter 6
+// is a different document that landed seven minutes earlier. The run resolves
+// to its request title, the title went to `matchIndexedDocuments`, and of
+// `[state, energy, market, 2025, chapter, 3, electricity, networks]` the
+// sibling's file name covers five: 0.63, over the 0.6 threshold.
+//
+// This is the same error as `indexedDocumentDecision`'s, reaching a second
+// caller, and it is the dangerous direction: a caller polling Chapter 3 reads
+// *complete, 46 chunks, 23 figures* and stops. The `runs` array beside it
+// saying 0/9 is the part a model weighs least against an explicit verdict.
+// It also gets worse as the corpus improves — it needs a sibling to collide
+// with, and this corpus is published in chapters by habit (the `State of the
+// energy market` set, `participant-build-pack-5`/`-6`, two versions of the
+// metering installation exemption guideline).
+//
+// Raising the threshold does not fix it. 0.63 is below 0.7, but a two-token
+// difference in a longer title lands above, and a threshold tuned against
+// tonight's corpus is tuned against a moving target. What fixes it is the
+// distinction `indexedDocumentDecision` already draws: there are three *exact*
+// kinds of evidence that a name is this document — the caller named the file,
+// the run reported it, or the URL matches — and token overlap is none of them.
+//
+// So overlap is kept, because it is what carries the title query shape at all
+// (`normalizeName` is trim-and-lowercase, so the official title never equals
+// the file name), but it is reported separately and **carries no verdict**. A
+// verdict is an answer to "did my document land", and a document that merely
+// resembles the query cannot answer it. Naming the file is still useful —
+// that is the string to re-query exactly.
+
+/** How a name was settled as the document in question. All three are exact. */
+export type DocumentMatchVia = "url" | "run" | "name";
+
+export interface StatusDocumentMatches {
+  /** Names that *are* the document, with what settled each. */
+  certain: { name: string; via: DocumentMatchVia }[];
+  /**
+   * Names that only resemble something asked about. Never the answer, and
+   * deliberately carries the term it resembled so a caller can see why.
+   */
+  similar: { name: string; coverage: number; resembles: string }[];
+}
+
+/**
+ * Split the indexed names into the document being asked about and the ones
+ * that merely look like it.
+ *
+ * `terms` is the query plus the title of every request that matched it;
+ * `runNames` is what completed runs reported; `wantedUrls` is the normalised
+ * `source_url` of those requests. Precedence among the exact three only
+ * decides which is *reported*, since any of them settles it on its own.
+ */
+export function matchStatusDocuments(
+  rows: readonly { name: string; sourceUrl: string | null }[],
+  terms: readonly string[],
+  runNames: readonly string[],
+  wantedUrls: readonly string[]
+): StatusDocumentMatches {
+  const names = rows.map((row) => row.name);
+  const certain = new Map<string, DocumentMatchVia>();
+  const keep = (name: string, via: DocumentMatchVia) => {
+    if (!certain.has(name)) certain.set(name, via);
+  };
+
+  const wanted = new Set(wantedUrls);
+  if (wanted.size > 0) {
+    for (const row of rows) {
+      const indexed = row.sourceUrl ? normalizeSourceUrl(row.sourceUrl) : null;
+      if (indexed && wanted.has(indexed)) keep(row.name, "url");
+    }
+  }
+
+  // `normalizeTitle` is the same trim-and-lowercase `normalizeName` applies to
+  // a file name, which is what keeps the two sides comparable without this
+  // file importing the upload vocabulary.
+  const exact = (value: string): string | undefined =>
+    names.find((name) => normalizeTitle(name) === normalizeTitle(value));
+
+  for (const named of runNames) {
+    const hit = exact(named);
+    if (hit) keep(hit, "run");
+  }
+  for (const term of terms) {
+    const hit = exact(term);
+    if (hit) keep(hit, "name");
+  }
+
+  // Best coverage wins where two terms both reach a name, so the reported
+  // score is the strongest reason it is on the list rather than the last one.
+  const similar = new Map<string, { name: string; coverage: number; resembles: string }>();
+  for (const term of terms) {
+    for (const match of matchIndexedDocuments(term, names).slice(0, 3)) {
+      if (certain.has(match.name)) continue;
+      const held = similar.get(match.name);
+      if (held && held.coverage >= match.coverage) continue;
+      similar.set(match.name, { name: match.name, coverage: match.coverage, resembles: term });
+    }
+  }
+
+  return {
+    certain: [...certain].map(([name, via]) => ({ name, via })),
+    similar: [...similar.values()].sort((a, b) => b.coverage - a.coverage),
+  };
+}
+
 /**
  * The `source_url` column being absent, as opposed to the table being absent.
  *
