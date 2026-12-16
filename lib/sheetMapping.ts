@@ -169,6 +169,93 @@ export function columnGroupLabel(
   return null;
 }
 
+/**
+ * The dimension a column inherits from a header row, resolved by *vocabulary*
+ * rather than by position.
+ *
+ * `columnGroupLabel` takes the nearest label at or to the left, which is right
+ * when a row labels one dimension and wrong when it labels two. Schedule 4
+ * writes both into row 3, interleaved, at the first two columns of every
+ * group:
+ *
+ *   row 1 | B: Back to Contents | M: Annual        | Y: Quarterly | AJ: Annual
+ *   row 3 | B: Residential  C: Electricity  |  Y: Residential  Z: Gas
+ *
+ * Carried forward by position, `fuel` for column B resolves to "Residential" —
+ * the segment, sitting one column to the *left* of the fuel it was meant to
+ * find. Every group then reads as the same fuel, the Electricity and Gas
+ * blocks of one sheet write one key, and `mappingProblems` refuses the sheet
+ * for a collision the resolution manufactured. Eleven of Schedule 4's fifteen
+ * sheets, every release.
+ *
+ * So a group's labels are read as a *set*: the run of adjacent non-empty cells
+ * the column belongs to, of which the one that canonicalises to the dimension
+ * being asked for is the answer. Within the run the nearest at or to the left
+ * still wins, which is what keeps the dominant Schedule 3 shape — a row whose
+ * label is repeated in every column of each group — reading exactly as it does
+ * today; only when nothing at or to the left of the column answers for that
+ * dimension does it take the nearest to the right *inside the same run*, which
+ * is the interleaved pair above and nothing else.
+ *
+ * And when no cell in the run canonicalises at all, it falls back to the plain
+ * carry-forward. A sheet that states a fuel in wording the vocabulary does not
+ * know still reads as it did, raw value intact: this only ever corrects a
+ * label that was being read as the wrong dimension.
+ */
+/**
+ * Whether a header cell answers for a dimension at all.
+ *
+ * The closed vocabularies are the only thing that can tell a fuel label from a
+ * segment label sitting beside it, which is the whole reason the resolution
+ * above asks. `canonicalJurisdiction` is deliberately strict about state names
+ * colliding with retailer names, and that strictness is what makes it usable
+ * here.
+ */
+const answersJurisdiction = (raw: string) => canonicalJurisdiction(raw) !== null;
+const answersFuel = (raw: string) => canonicalFuel(raw) !== null;
+const answersCustomerType = (raw: string) => canonicalCustomerType(raw) !== null;
+
+export function columnGroupLabelFor(
+  sheet: SheetLike,
+  row: number,
+  column: string,
+  firstColumn: string,
+  answers: (raw: string) => boolean
+): string | null {
+  const start = columnIndex(column);
+  const floor = columnIndex(firstColumn);
+
+  // The nearest non-empty cell at or to the left anchors the group.
+  let anchor = -1;
+  for (let i = start; i >= floor; i--) {
+    if (text(sheet.cell(row, columnLetters(i)))) {
+      anchor = i;
+      break;
+    }
+  }
+  if (anchor < 0) return null;
+
+  // The maximal run of adjacent non-empty cells containing it. Bounded on the
+  // left by the table and on the right by the first blank, so a run cannot
+  // run on into the next group — the blanks between groups are what separate
+  // them in this shape.
+  let from = anchor;
+  while (from - 1 >= floor && text(sheet.cell(row, columnLetters(from - 1)))) from--;
+  let to = anchor;
+  while (text(sheet.cell(row, columnLetters(to + 1)))) to++;
+
+  let left: string | null = null;
+  let right: string | null = null;
+  for (let i = from; i <= to; i++) {
+    const value = text(sheet.cell(row, columnLetters(i)));
+    if (!value || !answers(value)) continue;
+    if (i <= start) left = value;
+    else if (right === null) right = value;
+  }
+
+  return left ?? right ?? text(sheet.cell(row, columnLetters(anchor)));
+}
+
 /** "B3" → { column: "B", row: 3 }, or null. */
 export function parseCellRef(ref: string): { column: string; row: number } | null {
   const m = String(ref).trim().toUpperCase().match(/^([A-Z]{1,3})([1-9]\d{0,6})$/);
@@ -419,11 +506,11 @@ export function mappingProblems(sheet: SheetLike, mapping: SheetMapping): string
     const group = rows_
       ? [
           rows_.jurisdiction
-            ? columnGroupLabel(sheet, rows_.jurisdiction, entry.column, firstMapped)
+            ? columnGroupLabelFor(sheet, rows_.jurisdiction, entry.column, firstMapped, answersJurisdiction)
             : "",
-          rows_.fuel ? columnGroupLabel(sheet, rows_.fuel, entry.column, firstMapped) : "",
+          rows_.fuel ? columnGroupLabelFor(sheet, rows_.fuel, entry.column, firstMapped, answersFuel) : "",
           rows_.customerType
-            ? columnGroupLabel(sheet, rows_.customerType, entry.column, firstMapped)
+            ? columnGroupLabelFor(sheet, rows_.customerType, entry.column, firstMapped, answersCustomerType)
             : "",
         ].join("|")
       : "";
@@ -728,10 +815,10 @@ export function extractRows(sheet: SheetLike, mapping: SheetMapping): Observatio
     const { jurisdiction: jRow, fuel: fRow, customerType: cRow } = mapping.dimensionRows;
     for (const entry of mapping.metrics) {
       columnDims.set(entry.column, {
-        jurisdiction: jRow ? columnGroupLabel(sheet, jRow, entry.column, firstMetricColumn) : null,
-        fuel: fRow ? columnGroupLabel(sheet, fRow, entry.column, firstMetricColumn) : null,
+        jurisdiction: jRow ? columnGroupLabelFor(sheet, jRow, entry.column, firstMetricColumn, answersJurisdiction) : null,
+        fuel: fRow ? columnGroupLabelFor(sheet, fRow, entry.column, firstMetricColumn, answersFuel) : null,
         customerType: cRow
-          ? columnGroupLabel(sheet, cRow, entry.column, firstMetricColumn)
+          ? columnGroupLabelFor(sheet, cRow, entry.column, firstMetricColumn, answersCustomerType)
           : null,
       });
     }
