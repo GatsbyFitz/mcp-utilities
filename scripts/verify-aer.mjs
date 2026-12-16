@@ -1300,5 +1300,105 @@ console.log("A fuel and segment the mapping did not relay:");
     JSON.stringify(mappingProblems(sheet, correct)));
 }
 
+// ---------------------------------------------------------------------------
+// Row 3 states two dimensions at once, interleaved across the column groups
+// ---------------------------------------------------------------------------
+// The real Schedule 4 shape, read off the sheet's own cells after the header
+// region started printing on every rejection:
+//
+//   row 1 | A: Quarterly | M: Annual | Y: Quarterly | AJ: Annual
+//   row 3 | A: <period span> | B: Residential | C: Electricity
+//         | M: Residential | N: Electricity | Y: Residential | Z: Gas
+//
+// Each group writes the customer segment in its *first* column and the fuel
+// in its *second*. A nearest-at-or-left carry-forward therefore resolves the
+// fuel of column B to B3 — "Residential", the segment, one column short of
+// the fuel it was looking for. Every group then reads as the same fuel, the
+// Electricity and Gas blocks share one observation key, and the sheet is
+// refused for a collision the *resolution* manufactured: eleven of Schedule
+// 4's fifteen sheets, on every release. `columnGroupLabelFor` asks the
+// closed vocabulary which cell of the group answers which dimension, so the
+// two cannot be swapped whatever order they are written in.
+{
+  console.log("\nrow 3 interleaves segment and fuel across column groups");
+
+  const cells = {
+    A3: "Q4 2022-23 to Q4 2023-24",
+    B3: "Residential", C3: "Electricity",
+    Y3: "Residential", Z3: "Gas",
+    B4: "Hardship customers", Y4: "Hardship customers",
+    B5: "Q4 2022-23", Y5: "Q4 2022-23",
+    A6: "AGL", B6: 11842, Y6: 1158,
+  };
+  const sheet = sheetOf("Hardship concessions", cells, 6);
+  const mapping = {
+    metricRow: 4,
+    periodRow: 5,
+    dimensions: { retailer: "A" },
+    sheetDimensions: {},
+    // Both dimensions really are on row 3, so naming it twice is correct here
+    // — it is the resolution that has to tell them apart, not the mapping.
+    dimensionRows: { fuel: 3, customerType: 3 },
+    metrics: [
+      { column: "B", raw: "Hardship customers", metric: "hardship_customers" },
+      { column: "Y", raw: "Hardship customers", metric: "hardship_customers" },
+    ],
+  };
+
+  const problems = mappingProblems(sheet, mapping);
+  check("the sheet is no longer refused for a manufactured collision",
+    !problems.some((x) => /both map to metric/.test(x)), JSON.stringify(problems));
+
+  const rows = extractRows(sheet, mapping);
+  check("and both columns are extracted",
+    rows.length === 2, JSON.stringify(rows.map((r) => r.cellRef)));
+  check("the quarterly electricity column reads Electricity",
+    rows.find((r) => r.cellRef === "B6")?.fuelRaw === "Electricity",
+    JSON.stringify(rows.find((r) => r.cellRef === "B6")));
+  check("the quarterly gas column reads Gas",
+    rows.find((r) => r.cellRef === "Y6")?.fuelRaw === "Gas",
+    JSON.stringify(rows.find((r) => r.cellRef === "Y6")));
+  check("and the segment is not consumed by the fuel",
+    rows.every((r) => r.customerTypeRaw === "Residential"),
+    JSON.stringify(rows.map((r) => r.customerTypeRaw)));
+  check("so the two columns no longer share an observation key",
+    new Set(rows.map((r) => r.fuel)).size === 2,
+    JSON.stringify(rows.map((r) => r.fuel)));
+
+  // The dominant Schedule 3 shape is a single label at the group's first
+  // column with the rest of the group blank. Nothing about it changes.
+  const oneLabelPerGroup = sheetOf("Disconnections Resi", {
+    A3: "Q4 2022-23 to Q4 2023-24", B3: "Electricity", Y3: "Gas",
+    B4: "Disconnections", Y4: "Disconnections",
+    B5: "Q4 2022-23", Y5: "Q4 2022-23",
+    A6: "AGL", B6: 1320, Y6: 220,
+  }, 6);
+  const perGroup = extractRows(oneLabelPerGroup, { ...mapping, dimensionRows: { fuel: 3 },
+    metrics: [
+      { column: "B", raw: "Disconnections", metric: "disconnections" },
+      { column: "Y", raw: "Disconnections", metric: "disconnections" },
+    ] });
+  check("one label per group still resolves left-to-right",
+    perGroup.map((r) => r.fuelRaw).join("/") === "Electricity/Gas",
+    JSON.stringify(perGroup.map((r) => r.fuelRaw)));
+
+  // And where nothing in the group answers the dimension at all, the plain
+  // carry-forward is still what comes back — a sheet using wording the
+  // vocabulary does not know reads exactly as it does today, raw intact.
+  const unknownWording = sheetOf("Hardship concessions", {
+    A3: "Q4 2022-23 to Q4 2023-24", B3: "Reticulated", Y3: "Bottled",
+    B4: "Hardship customers", Y4: "Hardship customers",
+    B5: "Q4 2022-23", Y5: "Q4 2022-23",
+    A6: "AGL", B6: 11842, Y6: 1158,
+  }, 6);
+  const unknown = extractRows(unknownWording, { ...mapping, dimensionRows: { fuel: 3 } });
+  check("an unrecognised label is still carried forward verbatim",
+    unknown.map((r) => r.fuelRaw).join("/") === "Reticulated/Bottled",
+    JSON.stringify(unknown.map((r) => r.fuelRaw)));
+  check("and is not stored as a canonical fuel",
+    unknown.every((r) => r.fuel === null), JSON.stringify(unknown.map((r) => r.fuel)));
+}
+
+
 console.log(failures === 0 ? "\nAll AER parsing checks passed." : `\n${failures} check(s) failed.`);
 process.exit(failures === 0 ? 0 : 1);
