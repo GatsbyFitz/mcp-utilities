@@ -122,6 +122,17 @@ which is too late for a parse that never banked. A caller that loses the race is
 told so and the blob it just downloaded is deleted, since every download gets
 its own uuid-prefixed pathname and so cannot touch the live run's copy.
 
+**A refusal's reason is in a field, not only in the prose.** Three branches end
+in `status: "pending"` — no URL supplied, host not on the allowlist, and the
+file name already taken by a different document — and each calls for a different
+response: supply a link, stop retrying this host, let a human settle a
+collision. All three said so only in `content[0].text`, and at least one client
+surfaces `structuredContent` alone, so they arrived indistinguishable, with no
+reason at all, while the fetch-failed branch a few lines up had carried one all
+along. The name clash is the one that matters, because it is the only pending
+state a caller should not try to resolve by itself; it now names the document it
+collided with, which is something the caller can act on.
+
 **The failure row is behind the queue cap, which it was not.** The
 `MAX_PENDING_REQUESTS` check sits after the auto-ingest block, so the `INSERT`
 recording a failed fetch bypassed it: a caller naming a host that answers 403

@@ -316,6 +316,11 @@ export function registerRequestDocumentTool(server: McpServer): void {
           };
         }
 
+        // Set only where an allowed host was refused for a name clash, so the
+        // pending response below can say which document it collided with
+        // rather than leaving the caller to infer it from prose.
+        let nameClash: string | null = null;
+
         if (willIngest && url) {
           // Chunk ids are built from the file name, so two documents sharing
           // one name share an id namespace and the second overwrites the
@@ -630,6 +635,7 @@ export function registerRequestDocumentTool(server: McpServer): void {
           }
 
           // Fell through on a name clash. The queue path below records it.
+          nameClash = clash.name;
           console.warn(
             `[request_document] not auto-ingesting ${url}: ` +
               `"${fileName}" clashes with the indexed "${clash.name}"`
@@ -676,12 +682,23 @@ export function registerRequestDocumentTool(server: McpServer): void {
         // silently ignoring the flag. A model that asked for immediate
         // ingestion and got a queue entry will otherwise report the document
         // as added.
+        // ...and in a field, not only in the prose. `content[0].text` is not
+        // what a client reads: at least one surfaces `structuredContent` alone,
+        // so three branches that call for three different responses — supply a
+        // link, stop retrying this host, let a human settle a name collision —
+        // arrived as one indistinguishable `status: "pending"` with no reason
+        // at all, while the fetch-failed branch a few lines up has carried one
+        // all along. The name clash is the one that matters: it is the only
+        // pending state a caller should not try to resolve by itself.
+        let pendingReason: string | null = null;
         if (autoIngest === true) {
           if (!url) {
+            pendingReason = "no-source-url";
             followUp +=
               ` autoIngest was requested but no sourceUrl was given, so there was ` +
               `nothing to fetch.`;
           } else if (!isAutoIngestable(url)) {
+            pendingReason = "host-not-allowed";
             followUp +=
               ` autoIngest was requested but ${url} is not on the allowlist of ` +
               `publisher hosts this server will fetch from (${AUTO_INGEST_HOSTS.join(", ")}), ` +
@@ -689,10 +706,12 @@ export function registerRequestDocumentTool(server: McpServer): void {
               `not a transient failure — asking again with the same host will not ` +
               `change it.`;
           } else {
+            pendingReason = "file-name-taken";
             followUp +=
               ` autoIngest was requested and the host is allowed, but the file name ` +
-              `it would be stored under is already taken by a different document, so ` +
-              `a human needs to look at it.`;
+              `it would be stored under is already taken by a different document` +
+              (nameClash ? ` ("${nameClash}")` : "") +
+              `, so a human needs to look at it.`;
           }
         }
 
@@ -714,6 +733,12 @@ export function registerRequestDocumentTool(server: McpServer): void {
             sourceUrl: url,
             // Explicit so a client can surface "needs a link" without parsing prose.
             awaitingSourceUrl: url === null,
+            // Null when autoIngest was never asked for — queued review is then
+            // the contract, not a refusal of anything.
+            reason: pendingReason,
+            // The document whose name this one would have overwritten. Named
+            // because a caller can act on it: search for that name first.
+            clashesWith: nameClash,
           },
         };
       } catch (error) {
