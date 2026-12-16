@@ -96,6 +96,44 @@ bound, never a fetcher — and a URL already recorded in `uploads.source_url`
 (see [db/uploads_source_url.sql](../../db/uploads_source_url.sql)) is reported as
 already ingested instead of parsed again. `pnpm verify:publishers` pins all of it.
 
+**Identity is the URL, not the prose title — in both directions.** Two measured
+failures, opposite in effect and identical in cause, both with an exact URL in
+hand. *Refusing a document the corpus does not hold:* `matchIndexedDocuments`
+scores coverage over title tokens at 0.6, and this branch treated that score as
+a decision — `created: false`, no row written. Asked for the *AER Reliability
+Compliance Procedures and Guidelines*, four of `[aer, reliability, compliance,
+procedures, guidelines]` matched a gas-pipelines decision ingested seven
+minutes earlier and one did not: `reliability`, the only token that identifies
+it. The AER names a whole family of instruments from one template, so adding a
+document to this corpus made its siblings harder to add. The same URL ingested
+in 3m33s under a longer title. *And admitting one the queue already had:* the
+pending guard is the unique index `document_requests_pending_title_idx`, on
+`LOWER(TRIM(title))`, so one leading `AER ` made two rows for one
+`source_url` — the unattended path fetched a document a person had queued three
+months earlier and left their row sitting `pending`, with no link between the
+two.
+
+So `indexedDocumentDecision` asks the exact question first — a URL in
+`uploads.source_url` names *this file* — and only then the fuzzy one, which is
+the ordering bug underneath the first measurement. The bar for *refusing* on a
+title is now every token of the request accounted for, not 60% of them;
+anything less rides along as `possibleDuplicates` on whatever response the call
+ends with, because **a refusal leaves nothing behind, so the gap it creates is
+invisible** — no row, nothing in the review queue, no record that a document
+was wanted and turned away. The old refusal's advice made it worse: "call again
+with a title that distinguishes it" works only because extra tokens raise the
+denominator, so it rewarded padding a title while the tool's description
+demands the full official title and nothing else. It now says to supply the URL
+instead. `matchPendingRequest` closes the other direction by matching a pending
+row on its normalised URL as well as its title, title first because that is
+what the index is on; a row found by URL carries the same document by
+construction, so `pendingDuplicateAction` *resolves* it and the human's row is
+attached to the run. The residual limit is version tokens, which `titleTokens`
+strips: a version 6 asked for without its number still reads as the indexed
+version 5, and the URL is what settles that. `pnpm verify:publishers` pins the
+precedence, because the exact check answering second is the whole of the first
+bug.
+
 **It may not resolve a request a human is still holding.** The first version
 did. On a pending row with the same title it set `status = 'approved'`,
 `resolved_at = NOW()`, cleared `status_detail` and **rewrote `source_url` to the
@@ -121,6 +159,17 @@ chunk ids, and the claim row is also the only durable handle on a run that dies
 which is too late for a parse that never banked. A caller that loses the race is
 told so and the blob it just downloaded is deleted, since every download gets
 its own uuid-prefixed pathname and so cannot touch the live run's copy.
+
+**A refusal's reason is in a field, not only in the prose.** Three branches end
+in `status: "pending"` — no URL supplied, host not on the allowlist, and the
+file name already taken by a different document — and each calls for a different
+response: supply a link, stop retrying this host, let a human settle a
+collision. All three said so only in `content[0].text`, and at least one client
+surfaces `structuredContent` alone, so they arrived indistinguishable, with no
+reason at all, while the fetch-failed branch a few lines up had carried one all
+along. The name clash is the one that matters, because it is the only pending
+state a caller should not try to resolve by itself; it now names the document it
+collided with, which is something the caller can act on.
 
 **The failure row is behind the queue cap, which it was not.** The
 `MAX_PENDING_REQUESTS` check sits after the auto-ingest block, so the `INSERT`

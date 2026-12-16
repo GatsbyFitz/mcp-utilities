@@ -43,6 +43,25 @@
  *      stood, while `ingestion_status` read the same row and said the run had
  *      failed. `claimState` is the reconciliation, and like the one above it is
  *      pure so that this file can reach it.
+ *   7. **A document is judged by its own run.** `ingestion_status` took one
+ *      `markedPages` from the first run in the result set and applied it to
+ *      every document in the response, so one guideline reported both
+ *      `complete` and `incomplete` from the same row, minutes apart, with the
+ *      *other* document's reason attached. `markedPagesFor` pairs a document
+ *      with the run that names it; this section pins both directions, since a
+ *      pairing that is merely eager would put the shared scalar back under a
+ *      different name.
+ *   8. **Identity is the URL, not the prose title.** Two measured failures,
+ *      opposite in direction and identical in cause. A coverage score over
+ *      title tokens *refused* a document the corpus did not hold, because the
+ *      AER names a whole family of instruments from one template and the only
+ *      distinguishing token was the one that did not match. And the pending
+ *      queue, keyed on `LOWER(TRIM(title))`, *admitted* a second row for a
+ *      file a person had already queued, because one leading "AER " makes two
+ *      titles. Both had an exact URL in hand. `indexedDocumentDecision` and
+ *      `matchPendingRequest` are pure for the usual reason, and the ordering
+ *      assertion is the one that matters: the exact check must answer before
+ *      the fuzzy one, which is the bug underneath the first measurement.
  */
 import {
   AUTO_INGEST_HOSTS,
@@ -51,13 +70,15 @@ import {
   publisherForUrl,
 } from "@/lib/publishers";
 import {
+  indexedDocumentDecision,
   matchIngestedUrl,
+  matchPendingRequest,
   normalizeSourceUrl,
   pendingDuplicateAction,
 } from "@/lib/documentRequests";
 import { MARKDOWN_MODEL, maxInlinePdfBytes } from "@/lib/models";
 import { MAX_UPLOAD_BYTES } from "@/lib/upload";
-import { claimState, ingestionVerdict } from "@/lib/ingestSteps";
+import { claimState, ingestionVerdict, markedPagesFor } from "@/lib/ingestSteps";
 import {
   DocumentFetchError,
   describeFetchFailure,
@@ -422,6 +443,208 @@ check(
   ),
   "the refusal's text is built from this, so a wrong 'running' is a false claim"
 );
+
+// ---------------------------------------------------------------------------
+console.log("\nWhich run is this document's run?");
+// ---------------------------------------------------------------------------
+
+// The two runs from the measurement in lib/ingestSteps: same workbook of
+// guidelines, ingested the same night, differing in exactly the field that
+// decides a figureless document's verdict.
+const transmission = "Ring-fencing guideline (electricity transmission) - version 5 - Feb 2025_1.pdf";
+const distribution = "Ring-fencing guideline (electricity distribution) - version 4 - Feb 2025.pdf";
+const runs = [
+  { outcome: { fileName: distribution, figureReport: { markedPages: 0 } } },
+  { outcome: { fileName: transmission, figureReport: { markedPages: 1 } } },
+];
+
+check(
+  "a document takes the marked-page count from the run that names it",
+  markedPagesFor(transmission, runs) === 1,
+  "the distribution run is first in the list and reports 0; order must not decide this"
+);
+check(
+  "...and its sibling takes its own, not the first one found",
+  markedPagesFor(distribution, runs) === 0
+);
+check(
+  "a document no run names is not judged against another's count",
+  markedPagesFor("guide-to-cdr-apis.pdf", runs) === null,
+  "null is what ingestionVerdict reports as unverified — the honest answer, not a figure failure"
+);
+check(
+  "the two measured verdicts no longer contradict each other",
+  ingestionVerdict({
+    recorded: true,
+    chunks: 42,
+    figures: 0,
+    markedPages: markedPagesFor(transmission, runs),
+  }).verdict === "incomplete" &&
+    ingestionVerdict({
+      recorded: true,
+      chunks: 47,
+      figures: 0,
+      markedPages: markedPagesFor(distribution, runs),
+    }).verdict === "complete",
+  "transmission marked a page and stored no figure; distribution marked none, so having none is right"
+);
+check(
+  "names are compared the way ingestion_runs is keyed, not byte for byte",
+  markedPagesFor(`  ${transmission.toUpperCase()}  `, runs) === 1,
+  "a file name reaches this from the uploads row, the run's return value and the query"
+);
+check(
+  "a run carrying a report but no name pairs with nothing",
+  markedPagesFor(transmission, [{ outcome: { figureReport: { markedPages: 7 } } }]) === null,
+  "this is the old behaviour exactly: an unattributed count applied to whoever asked"
+);
+check(
+  "a run that names this document but carries no report is not a zero",
+  markedPagesFor(transmission, [{ outcome: { fileName: transmission } }]) === null,
+  "zero means the Markdown marked no figures, which is a claim; absent means nobody said"
+);
+check(
+  "no runs at all is null, not a verdict",
+  markedPagesFor(transmission, []) === null
+);
+check(
+  "a run with no outcome does not throw",
+  markedPagesFor(transmission, [{ outcome: null }, ...runs]) === 1,
+  "an incomplete or aged-out run sits in the same array as a completed one"
+);
+check(
+  "an empty file name matches no run",
+  markedPagesFor("   ", runs) === null
+);
+
+// ---------------------------------------------------------------------------
+// 8. Identity is the URL, not the prose title
+// ---------------------------------------------------------------------------
+console.log("\nIdentity is the URL, not the prose title");
+
+// The measured refusal. The elision in the logged file name is the report's;
+// what this fixture has to reproduce is the coverage it scored (0.8), which is
+// every token of the request but `reliability` — the one that identifies it.
+const gasPipelines =
+  "AER - Compliance procedures and guidelines final decision - gas pipelines - 17 December 2024.pdf";
+const retailLaw = "Final (Retail Law) Compliance procedures and guidelines.pdf";
+const reliability = "AER Reliability Compliance Procedures and Guidelines";
+const reliabilityUrl =
+  "https://www.aer.gov.au/system/files/2025-08/reliability-compliance-procedures-and-guidelines.pdf";
+
+const corpus = [
+  { name: gasPipelines, sourceUrl: "https://www.aer.gov.au/system/files/gas-pipelines.pdf" },
+  { name: retailLaw, sourceUrl: null },
+];
+
+const reliabilityDecision = indexedDocumentDecision(reliability, reliabilityUrl, corpus);
+check(
+  "a sibling in the same template family does not refuse the request",
+  reliabilityDecision.kind === "maybe",
+  "four of five tokens matched and the fifth was the only one that identified it; " +
+    "this was refused outright, and the same document ingested fine under a longer title"
+);
+check(
+  "...and the sibling still rides along as advice",
+  reliabilityDecision.kind === "maybe" &&
+    reliabilityDecision.matches.some((m) => m.name === gasPipelines && m.coverage === 0.8),
+  "the measured 0.8; a refusal left no row at all, so the gap it made was invisible"
+);
+check(
+  "a near-match with no URL at all is still only advice",
+  indexedDocumentDecision(reliability, null, corpus).kind === "maybe"
+);
+
+// The ordering. A URL already ingested is the exact question and has to answer
+// first — it was asked second, after the token score had already returned.
+const sameUrl = [
+  { name: "Something Else Entirely.pdf", sourceUrl: reliabilityUrl },
+  { name: reliability + ".pdf", sourceUrl: null },
+];
+const exact = indexedDocumentDecision(reliability, reliabilityUrl, sameUrl);
+check(
+  "an ingested URL answers before any title score",
+  exact.kind === "same-document" && exact.via === "url" && exact.name === "Something Else Entirely.pdf",
+  "the second row covers every token of the title; the URL still wins, and names its own row"
+);
+check(
+  "a URL match is reported as a URL match",
+  exact.kind === "same-document" && exact.via === "url"
+);
+
+// The title bar that remains: every token accounted for, not 60% of them.
+const fullCover = indexedDocumentDecision(
+  "Better Bills Guideline",
+  null,
+  [{ name: "AER Better Bills Guideline Version 2 - June 2024.pdf", sourceUrl: null }]
+);
+check(
+  "a name accounting for every token of the request is the same document",
+  fullCover.kind === "same-document" && fullCover.via === "title"
+);
+check(
+  "a name one token short of the request is not",
+  indexedDocumentDecision("Better Bills Guideline Victoria", null, [
+    { name: "AER Better Bills Guideline Version 2 - June 2024.pdf", sourceUrl: null },
+  ]).kind === "maybe"
+);
+check(
+  "nothing similar is an empty advisory list, not a refusal",
+  (() => {
+    const d = indexedDocumentDecision("Gas Statement of Opportunities", null, corpus);
+    return d.kind === "maybe" && d.matches.length === 0;
+  })()
+);
+check(
+  "an unparseable URL falls through to the title rather than matching garbage",
+  indexedDocumentDecision(reliability, "not a url", corpus).kind === "maybe"
+);
+
+// The mirror: one URL, two pending rows, because the queue's key is the title.
+const queued = [
+  {
+    id: "552a045c",
+    title: "Network Exemptions Guideline (Version 7) - August 2025",
+    sourceUrl:
+      "https://www.aer.gov.au/system/files/2025-08/Network%20Exemptions%20Guideline%20(version%207)%20-%20August%202025.pdf",
+  },
+];
+const askedAs = "AER Network Exemptions Guideline (Version 7) - August 2025";
+check(
+  "a pending row is found by its URL when the title differs by one word",
+  matchPendingRequest(askedAs, queued[0].sourceUrl, queued)?.id === "552a045c",
+  "one leading \"AER \" held two rows for one file; the human's sat pending while the second ingested"
+);
+check(
+  "...and a URL-matched row resolves rather than refusing",
+  pendingDuplicateAction(queued[0].sourceUrl, queued[0].sourceUrl) === "resolve",
+  "which is what attaches that three-month-old row to the run instead of orphaning it"
+);
+check(
+  "the query string and a trailing slash do not make a second row",
+  matchPendingRequest(askedAs, queued[0].sourceUrl + "/?utm_source=release-page", queued)?.id ===
+    "552a045c"
+);
+check(
+  "an exact title still wins over a URL on another row",
+  matchPendingRequest(askedAs, queued[0].sourceUrl, [
+    { id: "title-row", title: askedAs, sourceUrl: null },
+    ...queued,
+  ])?.id === "title-row",
+  "the unique index is on the title, so that is the row an INSERT would collide with"
+);
+check(
+  "a row holding no URL is not matched by one",
+  matchPendingRequest(askedAs, queued[0].sourceUrl, [
+    { id: "no-url", title: "Something else", sourceUrl: null },
+  ]) === null
+);
+check(
+  "with no URL supplied the title is all there is",
+  matchPendingRequest(askedAs, null, queued) === null,
+  "the queued row's title differs, and nothing else was offered to compare"
+);
+
 
 console.log(
   failed

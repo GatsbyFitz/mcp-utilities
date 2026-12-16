@@ -186,6 +186,128 @@ export function matchIngestedUrl(
   return hit?.name ?? null;
 }
 
+// ---------------------------------------------------------------------------
+// Refusing needs certainty; suggesting does not
+// ---------------------------------------------------------------------------
+// `matchIndexedDocuments` is the suggestion, and `request_document` used to
+// treat it as the decision: any indexed name accounting for 60% of the
+// requested title's tokens ended the call with `already-indexed` and no row
+// written. Measured against the deployed corpus, that refused a document the
+// corpus did not hold, over the same URL both times:
+//
+//   "AER Reliability Compliance Procedures and Guidelines"
+//     -> refused; closest was "AER - Procedures and Guidelines final decision
+//        - ... gas pipelines - 17 December 2024.pdf" at 0.8
+//   "Reliability Compliance Procedures and Guidelines (National Electricity
+//    Rules)"
+//     -> ingested; 9/9, 31 chunks, searchable
+//
+// Of [aer, reliability, compliance, procedures, guidelines] four tokens
+// matched and one did not: `reliability`, the only token that identifies the
+// document. The AER titles its instruments from a template, so a coverage
+// score reads a whole family as one document — and the 0.8 match was against a
+// file ingested seven minutes earlier, so adding a document to this corpus
+// made its siblings harder to add.
+//
+// The refusal's own advice compounded it. "Call again with a title that
+// distinguishes it" works only because extra tokens raise the denominator, so
+// it rewards padding a title while the tool's description demands the full
+// official title and nothing else. A caller obeying the description was
+// refused; one padding got through.
+//
+// So the bar for refusing is certainty, and there are two kinds of it here. A
+// URL matching `uploads.source_url` names *this file* — the exact question,
+// and the reason that check now runs first rather than after the token score,
+// which is the ordering bug underneath the measurement above. Failing that, a
+// name accounting for *every* token of the request says the request names
+// nothing that document does not; one short of that is a sibling. The residual
+// limit is version tokens, which `titleTokens` strips, so a version 6 asked
+// for without its number still reads as the indexed version 5 — which is what
+// the URL check is for, and what a supplied URL settles.
+//
+// Anything less is advisory, returned with the response rather than acted on,
+// and the call carries on to the ordinary path. A refusal leaves nothing
+// behind, so the gap it creates is invisible: no row, nothing in the review
+// queue, no record that a document was wanted and turned away.
+
+export type IndexedDecision =
+  /** The corpus already holds this document. `via` is what settled it. */
+  | { kind: "same-document"; name: string; via: "url" | "title" }
+  /** Nothing conclusive. `matches` is advisory, and may be empty. */
+  | { kind: "maybe"; matches: IndexedMatch[] };
+
+/**
+ * Whether the corpus already holds the requested document, deciding on the
+ * exact evidence before the fuzzy evidence.
+ *
+ * Pure so the precedence is checkable offline: a URL already ingested answers
+ * before any token score is computed, which is the property that broke.
+ */
+export function indexedDocumentDecision(
+  title: string,
+  url: string | null,
+  rows: readonly { name: string; sourceUrl: string | null }[]
+): IndexedDecision {
+  const ingestedAs = url ? matchIngestedUrl(url, rows) : null;
+  if (ingestedAs) return { kind: "same-document", name: ingestedAs, via: "url" };
+
+  const matches = matchIndexedDocuments(
+    title,
+    rows.map((row) => row.name)
+  ).slice(0, 3);
+  const certain = matches.find((match) => match.coverage >= 1);
+  if (certain) return { kind: "same-document", name: certain.name, via: "title" };
+
+  return { kind: "maybe", matches };
+}
+
+// ---------------------------------------------------------------------------
+// The queue's identity is the title too, and one leading "AER " makes two rows
+// ---------------------------------------------------------------------------
+// Measured on the deployed queue:
+//
+//   552a045c  "Network Exemptions Guideline (Version 7) - August 2025"
+//             pending, no run, requested 2026-09-16
+//   b5d354c0  "AER Network Exemptions Guideline (Version 7) - August 2025"
+//             approved, ingesting, requested 2026-12-16
+//
+// One `source_url`, character for character. The pending-duplicate guard is
+// the unique index `document_requests_pending_title_idx`, which is on
+// LOWER(TRIM(title)) — so the unattended path fetched a document a person had
+// queued three months earlier and left their row sitting `pending`: a review
+// queue holding a request for something already being ingested, with no link
+// between the two.
+//
+// This is the mirror of the refusal above. That one turned a document away
+// because two prose titles looked alike; this one admitted a second copy
+// because two prose titles looked different. Both decided identity on prose
+// with an exact URL in hand.
+//
+// Title first, because the unique index is on the title and a row matched that
+// way is the row an INSERT would collide with. The URL is the second pass, and
+// a row it finds carries the same document by construction, so
+// `pendingDuplicateAction` resolves it rather than refusing — which is what
+// attaches that three-month-old row to the run instead of orphaning it.
+
+/** The pending request this one is already in the queue as, if any. */
+export function matchPendingRequest<T extends { title: string; sourceUrl: string | null }>(
+  title: string,
+  url: string | null,
+  rows: readonly T[]
+): T | null {
+  const key = normalizeTitle(title);
+  const byTitle = rows.find((row) => normalizeTitle(row.title) === key);
+  if (byTitle) return byTitle;
+
+  const wanted = url ? normalizeSourceUrl(url) : null;
+  if (!wanted) return null;
+  return (
+    rows.find(
+      (row) => row.sourceUrl !== null && normalizeSourceUrl(row.sourceUrl) === wanted
+    ) ?? null
+  );
+}
+
 /**
  * The `source_url` column being absent, as opposed to the table being absent.
  *
