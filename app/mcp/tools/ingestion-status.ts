@@ -1,0 +1,443 @@
+import type { McpServer } from "@modelcontextprotocol/server";
+import * as z from "zod/v4";
+import { sql } from "@/lib/db";
+import {
+  isMissingSourceUrlColumn,
+  isMissingTable,
+  matchIndexedDocuments,
+  MAX_TITLE_LENGTH,
+  MISSING_SOURCE_URL_MESSAGE,
+  MISSING_TABLE_MESSAGE,
+  normalizeTitle,
+  type DocumentRequestStatus,
+} from "@/lib/documentRequests";
+import {
+  isMissingIngestionRunsTable,
+  MISSING_INGESTION_RUNS_MESSAGE,
+} from "@/lib/ingestionRuns";
+import { countsByDocument } from "@/lib/figureCounts";
+import { readRunProgress } from "@/lib/runProgress";
+import {
+  ingestionVerdict,
+  type IngestRunProgress,
+  type IngestionVerdict,
+} from "@/lib/ingestSteps";
+import { normalizeName } from "@/lib/upload";
+
+/**
+ * `ingestion_status` answers "did the thing I asked for actually arrive?".
+ *
+ * It exists because that question had no answer from outside the deployment.
+ * Two approved `request_document` rows produced no document and no visible
+ * error: the approval route catches its `DocumentFetchError`, writes the
+ * message to `status_detail`, and — until the log line added alongside this
+ * tool — logged nothing, so "the route was never hit", "the fetch failed" and
+ * "it is still running" were indistinguishable. A caller that cannot tell those
+ * apart either gives up on a document that merely needs a different URL, or
+ * waits forever for one that failed in the first second.
+ *
+ * Three sources, because each knows something the others cannot:
+ *
+ *   - `document_requests` — what was asked for, whether a human approved it,
+ *     and `status_detail`, which is where a fetch failure is already recorded.
+ *   - the workflow runtime, through `readRunProgress` — which step a run is on
+ *     and which one failed. Nothing about steps is persisted, so a run the
+ *     runtime has forgotten reports `unknown` rather than failed.
+ *   - `uploads` plus the vector index — whether anything is actually
+ *     searchable. This is the only one that answers the real question; see
+ *     `ingestionVerdict` for why a completed workflow does not.
+ *
+ * Read-only and unauthenticated, like every other tool on `/mcp`. It returns
+ * titles, file names, blob URLs and statuses — all of it either model-supplied
+ * in the first place or already returned by `search_docs` — and deliberately
+ * no row counts for other documents, no connection details and no raw driver
+ * errors beyond the `status_detail` a human approver would see.
+ */
+
+/** Postgres surfaces a malformed id by type, not by returning no rows. */
+const ID_SHAPE = /^[0-9a-f-]{6,36}$/i;
+
+interface RequestRow {
+  id: string;
+  title: string;
+  source_url: string | null;
+  status: DocumentRequestStatus;
+  status_detail: string | null;
+  run_id: string | null;
+  requested_at: string | Date;
+  resolved_at: string | Date | null;
+}
+
+interface UploadRow {
+  name: string;
+  chunks: string | number;
+  uploaded_at: string | Date;
+  blob_url: string | null;
+  /**
+   * Optional because the column ships as db/uploads_source_url.sql and may not
+   * have been run — the query below asks for it inside a try/catch and falls
+   * back to the four columns that have always existed.
+   */
+  source_url?: string | null;
+}
+
+interface RequestReport {
+  requestId: string;
+  title: string;
+  sourceUrl: string | null;
+  status: DocumentRequestStatus;
+  statusDetail: string | null;
+  runId: string | null;
+  requestedAt: string;
+  resolvedAt: string | null;
+}
+
+interface DocumentReport {
+  fileName: string;
+  chunks: number;
+  figures: number;
+  processes: number;
+  uploadedAt: string;
+  blobUrl: string | null;
+  /** Where the server fetched it, for an auto-ingest. Null for a browser upload. */
+  sourceUrl: string | null;
+  verdict: IngestionVerdict;
+  because: string;
+}
+
+const iso = (value: string | Date | null): string | null =>
+  value === null ? null : new Date(value).toISOString();
+
+export function registerIngestionStatusTool(server: McpServer) {
+  server.registerTool(
+    "ingestion_status",
+    {
+      title: "Check ingestion status",
+      description:
+        "Report what happened to a document that was requested or is being ingested. " +
+        "Takes a document title, a file name, a request id from request_document, or a " +
+        "workflow run id, and returns the request's status and any failure detail, the " +
+        "per-step progress of its ingestion run, and whether the document is actually " +
+        "searchable yet — a row in uploads with chunks indexed, which is a different " +
+        "question from whether the workflow finished. Use this after request_document " +
+        "returns 'queued' or 'ingesting' to find out whether the document arrived, and " +
+        "before asking for the same document a second time. Not a search tool: it reports " +
+        "on ingestion, and never returns document text — use search_docs for content and " +
+        "search_graph for relationships.",
+      inputSchema: {
+        query: z
+          .string()
+          .min(1)
+          .max(MAX_TITLE_LENGTH)
+          .describe(
+            "A document title, an indexed file name, a request id returned by " +
+              "request_document, or a workflow run id. A short id prefix is enough."
+          ),
+      },
+    },
+    async ({ query }) => {
+      const trimmed = query.trim();
+      if (!trimmed) {
+        return {
+          isError: true,
+          content: [{ type: "text" as const, text: "A title, file name, request id or run id is required." }],
+        };
+      }
+
+      try {
+        const requests = await findRequests(trimmed);
+
+        // Every name in `uploads` — ~60 rows, and the fuzzy title match needs
+        // all of them. The figure and process counts come from one pass over
+        // the vector index rather than from a stored count; see lib/figureCounts.
+        const [uploadRows, counts] = await Promise.all([
+          // `source_url` is asked for and degraded rather than assumed: it is
+          // the one column here created by hand (db/uploads_source_url.sql),
+          // and it was previously declared on `UploadRow` but never selected —
+          // so provenance read as absent on every document whether the
+          // migration had run or not.
+          sql`SELECT name, chunks, uploaded_at, blob_url, source_url FROM uploads`.catch(
+            (error: unknown) => {
+              if (!isMissingSourceUrlColumn(error)) throw error;
+              console.warn(`[ingestion_status] ${MISSING_SOURCE_URL_MESSAGE}`);
+              return sql`SELECT name, chunks, uploaded_at, blob_url FROM uploads`;
+            }
+          ),
+          countsByDocument().catch((error) => {
+            // A failed index scan must not cost the request's status, which is
+            // the half of the answer that comes from Postgres.
+            console.warn("[ingestion_status] could not count figures:", error);
+            return null;
+          }),
+        ]);
+
+        const uploads = uploadRows as UploadRow[];
+
+        // Candidate document names: anything the query itself names, plus the
+        // title of every request that matched it — an approved request stores
+        // the file name it was fetched as, and the two are rarely identical.
+        const names = uploads.map((row) => row.name);
+        const wanted = [trimmed, ...requests.map((r) => r.title)];
+        const matched = new Set<string>();
+        for (const term of wanted) {
+          const exact = names.find((name) => normalizeName(name) === normalizeName(term));
+          if (exact) {
+            matched.add(exact);
+            continue;
+          }
+          for (const match of matchIndexedDocuments(term, names).slice(0, 3)) {
+            matched.add(match.name);
+          }
+        }
+
+        // Runs worth reading: the one each request started, plus the query
+        // itself when it looks like a run id and matched nothing else.
+        const runIds = new Set(requests.map((r) => r.run_id).filter((id): id is string => !!id));
+        if (runIds.size === 0 && requests.length === 0 && ID_SHAPE.test(trimmed)) {
+          runIds.add(trimmed);
+        }
+        const runs = (
+          await Promise.all(
+            [...runIds].map((runId) =>
+              readRunProgress(runId).catch((error) => {
+                console.warn(`[ingestion_status] could not read run ${runId}:`, error);
+                return null;
+              })
+            )
+          )
+        ).filter((run): run is IngestRunProgress => run !== null);
+
+        // `markedPages` decides whether a document with no figures is correct
+        // or broken, and only a run that is still known reports it. One run per
+        // query in practice, so the first that carries a figure report wins.
+        const markedPages =
+          runs.find((run) => run.outcome?.figureReport)?.outcome?.figureReport?.markedPages ?? null;
+
+        const documents: DocumentReport[] = [...matched].map((name) => {
+          const row = uploads.find((u) => u.name === name)!;
+          const chunks = Number(row.chunks);
+          const figures = counts?.figures.get(name) ?? 0;
+          // A failed index scan reports zero figures for every document, which
+          // reads exactly like a figure pipeline that did nothing — so it is
+          // reported as unverified rather than run through the verdict at all.
+          const { verdict, because } = counts
+            ? ingestionVerdict({ recorded: true, chunks, figures, markedPages })
+            : {
+                verdict: "unverified" as const,
+                because:
+                  `${chunks} chunks are indexed; the figure count could not be read from the vector index, ` +
+                  "so whether its figures landed is unknown",
+              };
+          return {
+            fileName: name,
+            chunks,
+            figures,
+            processes: counts?.processes.get(name) ?? 0,
+            uploadedAt: iso(row.uploaded_at)!,
+            blobUrl: row.blob_url,
+            sourceUrl: row.source_url ?? null,
+            verdict,
+            because,
+          };
+        });
+
+        // Claimed but unfinished: a row here with no `uploads` row is an
+        // ingestion that started and stopped, whether or not its run survives.
+        const inFlight = await findInFlight([...matched, ...wanted]);
+
+        const reports: RequestReport[] = requests.map((row) => ({
+          requestId: row.id,
+          title: row.title,
+          sourceUrl: row.source_url,
+          status: row.status,
+          statusDetail: row.status_detail,
+          runId: row.run_id,
+          requestedAt: iso(row.requested_at)!,
+          resolvedAt: iso(row.resolved_at),
+        }));
+
+        const structuredContent = {
+          query: trimmed,
+          requests: reports,
+          runs,
+          documents,
+          inFlight,
+        };
+
+        return {
+          content: [{ type: "text" as const, text: render(trimmed, structuredContent) }],
+          structuredContent,
+        };
+      } catch (error) {
+        // Both tables are created by hand, so "not provisioned" is a real state
+        // and names the file to run rather than reading as a bug.
+        if (isMissingTable(error)) {
+          return {
+            isError: true,
+            content: [{ type: "text" as const, text: MISSING_TABLE_MESSAGE }],
+          };
+        }
+        if (isMissingIngestionRunsTable(error)) {
+          return {
+            isError: true,
+            content: [{ type: "text" as const, text: MISSING_INGESTION_RUNS_MESSAGE }],
+          };
+        }
+        const message = error instanceof Error ? error.message : String(error);
+        console.error("[ingestion_status] failed:", error);
+        return {
+          isError: true,
+          content: [{ type: "text" as const, text: `Could not read ingestion status: ${message}` }],
+        };
+      }
+    }
+  );
+}
+
+/**
+ * Requests matching the query by id, run id or title.
+ *
+ * Exact matches first and a fuzzy title pass only if those find nothing: a
+ * caller holding an id wants that row, not the three rows whose titles happen
+ * to share tokens with it. The id comparison is on `id::text` because a short
+ * prefix is what gets copied out of a response, and `LIKE` on a uuid column
+ * would otherwise be a type error rather than an empty result.
+ */
+async function findRequests(query: string): Promise<RequestRow[]> {
+  const exact = (await sql`
+    SELECT id, title, source_url, status, status_detail, run_id, requested_at, resolved_at
+    FROM document_requests
+    WHERE id::text = ${query}
+       OR id::text LIKE ${query + "%"}
+       OR run_id = ${query}
+       OR LOWER(TRIM(title)) = ${normalizeTitle(query)}
+    ORDER BY requested_at DESC
+    LIMIT 5
+  `) as RequestRow[];
+  if (exact.length > 0) return exact;
+
+  const recent = (await sql`
+    SELECT id, title, source_url, status, status_detail, run_id, requested_at, resolved_at
+    FROM document_requests
+    ORDER BY requested_at DESC
+    LIMIT 200
+  `) as RequestRow[];
+
+  const titles = recent.map((row) => row.title);
+  const close = new Set(matchIndexedDocuments(query, titles).slice(0, 3).map((m) => m.name));
+  return recent.filter((row) => close.has(row.title)).slice(0, 5);
+}
+
+/**
+ * Ingestions claimed in `ingestion_runs` that have no `uploads` row yet.
+ *
+ * Degrades rather than failing: this table is the newest of the three and a
+ * deployment without it can still answer everything else.
+ */
+async function findInFlight(
+  names: string[]
+): Promise<{ fileName: string; runId: string | null; hasMarkdown: boolean; startedAt: string }[]> {
+  const keys = [...new Set(names.map(normalizeName))].filter(Boolean);
+  if (keys.length === 0) return [];
+
+  try {
+    const rows = (await sql`
+      SELECT r.display_name, r.run_id, r.markdown_url, r.started_at
+      FROM ingestion_runs r
+      WHERE r.name = ANY(${keys})
+        AND NOT EXISTS (SELECT 1 FROM uploads u WHERE LOWER(TRIM(u.name)) = r.name)
+      ORDER BY r.started_at DESC
+    `) as {
+      display_name: string;
+      run_id: string | null;
+      markdown_url: string | null;
+      started_at: string | Date;
+    }[];
+    return rows.map((row) => ({
+      fileName: row.display_name,
+      runId: row.run_id,
+      hasMarkdown: row.markdown_url !== null,
+      startedAt: iso(row.started_at)!,
+    }));
+  } catch (error) {
+    if (isMissingIngestionRunsTable(error)) {
+      console.warn(`[ingestion_status] ${MISSING_INGESTION_RUNS_MESSAGE}`);
+      return [];
+    }
+    throw error;
+  }
+}
+
+/**
+ * The text rendering, which is what a model actually reads.
+ *
+ * Deliberately leads with the verdict and states the empty case as a fact
+ * about the three stores rather than as "not found" — a request id with no row
+ * and a title nobody ever asked for are different situations, and the caller
+ * is the only one who knows which it meant.
+ */
+function render(
+  query: string,
+  data: {
+    requests: RequestReport[];
+    runs: IngestRunProgress[];
+    documents: DocumentReport[];
+    inFlight: { fileName: string; runId: string | null; hasMarkdown: boolean; startedAt: string }[];
+  }
+): string {
+  const lines: string[] = [];
+
+  if (data.documents.length === 0 && data.requests.length === 0 && data.runs.length === 0 && data.inFlight.length === 0) {
+    return (
+      `Nothing matches "${query}". No request with that id or title, no run with that id, ` +
+      "and no indexed document with that name. If request_document returned a request id, " +
+      "quote it exactly; otherwise the document has not been requested here yet."
+    );
+  }
+
+  for (const doc of data.documents) {
+    lines.push(
+      `${doc.fileName} — ${doc.verdict}: ${doc.because}.`,
+      `  ${doc.chunks} chunks, ${doc.figures} figures, ${doc.processes} processes, ingested ${doc.uploadedAt}` +
+        (doc.sourceUrl ? `\n  fetched from ${doc.sourceUrl}` : "") +
+        (doc.blobUrl ? `\n  ${doc.blobUrl}` : "")
+    );
+  }
+
+  for (const req of data.requests) {
+    lines.push(
+      `Request ${req.requestId} — ${req.status}: "${req.title}"` +
+        (req.sourceUrl ? `\n  source: ${req.sourceUrl}` : "") +
+        (req.statusDetail ? `\n  detail: ${req.statusDetail}` : "") +
+        `\n  requested ${req.requestedAt}` +
+        (req.resolvedAt ? `, resolved ${req.resolvedAt}` : ", not yet resolved") +
+        (req.status === "pending"
+          ? "\n  Waiting for a human to approve it. Nothing has been fetched."
+          : "")
+    );
+  }
+
+  for (const run of data.runs) {
+    const head =
+      run.status === "unknown"
+        ? `Run ${run.runId} — the workflow runtime no longer has this run, so its steps cannot be reported. The document lines above are the authority on whether it landed.`
+        : `Run ${run.runId} — ${run.status}, ${run.completedCount}/${run.totalCount} steps` +
+          (run.currentStepLabel ? `, now: ${run.currentStepLabel}` : "") +
+          (run.failedStepLabel ? `, failed at: ${run.failedStepLabel}` : "");
+    lines.push(head);
+    if (run.error) lines.push(`  error: ${run.error.message}`);
+    if (run.resumable) {
+      lines.push("  The Markdown was saved before it stopped, so it can be retried without re-parsing the PDF.");
+    }
+  }
+
+  for (const row of data.inFlight) {
+    lines.push(
+      `${row.fileName} — claimed for ingestion at ${row.startedAt} and has no uploads row yet` +
+        (row.runId ? ` (run ${row.runId})` : "") +
+        (row.hasMarkdown ? ". Its Markdown is saved." : ". No Markdown saved yet.")
+    );
+  }
+
+  return lines.join("\n");
+}

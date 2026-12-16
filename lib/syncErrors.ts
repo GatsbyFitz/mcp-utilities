@@ -1,6 +1,7 @@
 import { isNotionClientError, APIErrorCode, ClientErrorCode } from "@notionhq/client";
 import { APICallError } from "ai";
 import { isMissingComplianceTable, MISSING_COMPLIANCE_MESSAGE } from "@/lib/compliance";
+import { redact } from "./redact";
 
 // ---------------------------------------------------------------------------
 // Turning a sync failure into something the operator can act on
@@ -20,8 +21,8 @@ import { isMissingComplianceTable, MISSING_COMPLIANCE_MESSAGE } from "@/lib/comp
 // returns a generic message and logs the real one. That rule exists to keep
 // connection strings and credentials out of a browser. This route is gated by
 // `getToken` and `middleware.ts`, so its only reader is the operator — who can
-// already see the logs. `redact` below is the backstop that keeps the
-// exception honest if a provider ever puts a token in a message.
+// already see the logs. `redact` (lib/redact.ts) is the backstop that keeps
+// the exception honest if a provider ever puts a token in a message.
 
 /** The phases of a sync, in the order the route runs them. */
 export type SyncStage = "notion" | "embeddings" | "vectors" | "graph" | "database";
@@ -35,18 +36,10 @@ export interface SyncErrorReport {
   detail: Record<string, unknown>;
 }
 
-/**
- * Strips token-shaped substrings from anything we are about to return.
- *
- * No provider is expected to put a credential in an error message. This exists
- * so that if one ever does, the paragraph above does not quietly become false.
- */
-export function redact(text: string): string {
-  return text
-    .replace(/\b(?:ntn|secret|sk|pk|ghp|xox[abprs])_[A-Za-z0-9_-]{8,}/gi, "[redacted]")
-    .replace(/\bBearer\s+[A-Za-z0-9._~+/-]{8,}=*/gi, "Bearer [redacted]")
-    .replace(/\b[A-Za-z0-9_-]{40,}\b/g, "[redacted]");
-}
+// `redact` lives in lib/redact.ts now that a second caller needs it —
+// `describeFetchFailure`, whose reader is unauthenticated. Re-exported here so
+// every existing importer, and `pnpm verify:sync-errors`, keep working.
+export { redact } from "./redact";
 
 /**
  * Notion errors, by identity *or* by shape.

@@ -1,5 +1,9 @@
 import { sql } from "@/lib/db";
 import { clearIngestionRun } from "@/lib/ingestionRuns";
+import {
+  isMissingSourceUrlColumn,
+  MISSING_SOURCE_URL_MESSAGE,
+} from "@/lib/documentRequests";
 import { v4 as uuidv4 } from "uuid";
 
 // ---------------------------------------------------------------------------
@@ -11,6 +15,15 @@ export interface IngestInput {
   fileName: string;
   sizeBytes: number;
   blob: BlobInfo;
+  /**
+   * Where the PDF was fetched from, when the server fetched it. Absent for a
+   * browser upload, which has no URL — the file came off someone's disk.
+   *
+   * Recorded so an unattended re-ingest of the same URL can be refused before
+   * anything is fetched; see db/uploads_source_url.sql for why the file name
+   * cannot answer that.
+   */
+  sourceUrl?: string | null;
 }
 
 export interface BlobInfo {
@@ -28,17 +41,56 @@ export async function recordUpload(
   sizeBytes: number,
   blob: BlobInfo,
   chunkCount: number,
-  markdownUrl: string
+  markdownUrl: string,
+  // Defaulted rather than required: a browser upload has no source URL, and a
+  // run resumed from a journal written before this parameter existed replays
+  // without it.
+  sourceUrl: string | null = null
 ) {
   "use step";
 
-  await sql`
-    INSERT INTO uploads (id, name, chunks, size_bytes, uploaded_at, blob_url, blob_download_url, blob_path, markdown_url)
-    VALUES (
-      ${uuidv4()}, ${fileName}, ${chunkCount}, ${sizeBytes},
-      NOW(), ${blob.url}, ${blob.downloadUrl}, ${blob.pathname}, ${markdownUrl}
-    )
-  `;
+  const id = uuidv4();
+
+  if (sourceUrl === null) {
+    // The common path, left exactly as it was: a browser upload has nothing to
+    // record here, so it never touches a column that may not exist yet.
+    await sql`
+      INSERT INTO uploads (id, name, chunks, size_bytes, uploaded_at, blob_url, blob_download_url, blob_path, markdown_url)
+      VALUES (
+        ${id}, ${fileName}, ${chunkCount}, ${sizeBytes},
+        NOW(), ${blob.url}, ${blob.downloadUrl}, ${blob.pathname}, ${markdownUrl}
+      )
+    `;
+  } else {
+    try {
+      await sql`
+        INSERT INTO uploads (id, name, chunks, size_bytes, uploaded_at, blob_url, blob_download_url, blob_path, markdown_url, source_url)
+        VALUES (
+          ${id}, ${fileName}, ${chunkCount}, ${sizeBytes},
+          NOW(), ${blob.url}, ${blob.downloadUrl}, ${blob.pathname}, ${markdownUrl}, ${sourceUrl}
+        )
+      `;
+    } catch (error) {
+      // The column is created by hand like everything else here, so a
+      // deployment that has not run the migration must still finish an
+      // ingestion that has already paid for the parse, the embeddings and the
+      // graph. It loses the provenance, which is why the warning names the
+      // file to run. A failed INSERT writes nothing, so the retry below cannot
+      // produce a second row.
+      if (!isMissingSourceUrlColumn(error)) throw error;
+      console.warn(
+        `[recordUpload] ${MISSING_SOURCE_URL_MESSAGE} ` +
+          `Recording ${fileName} without the URL it was fetched from.`
+      );
+      await sql`
+        INSERT INTO uploads (id, name, chunks, size_bytes, uploaded_at, blob_url, blob_download_url, blob_path, markdown_url)
+        VALUES (
+          ${id}, ${fileName}, ${chunkCount}, ${sizeBytes},
+          NOW(), ${blob.url}, ${blob.downloadUrl}, ${blob.pathname}, ${markdownUrl}
+        )
+      `;
+    }
+  }
 
   // The document has landed, so it is no longer an ingestion needing
   // finalisation. Best-effort on purpose: this runs after the insert above, and

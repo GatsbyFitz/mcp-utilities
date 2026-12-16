@@ -1,5 +1,6 @@
 import { lookup } from "node:dns/promises";
 import { put } from "@vercel/blob";
+import { redact } from "./redact";
 import {
   ALLOWED_SPREADSHEET_CONTENT_TYPES,
   ALLOWED_UPLOAD_CONTENT_TYPES,
@@ -22,7 +23,94 @@ import {
 // ---------------------------------------------------------------------------
 
 /** A refusal the operator should see, as opposed to an internal failure. */
-export class DocumentFetchError extends Error {}
+export class DocumentFetchError extends Error {
+  // Set explicitly because a subclass does not get one: an `extends Error`
+  // with no constructor reports `name === "Error"`, so a log line, a serialised
+  // error and the shape check in `refusalIn` below all lose the one word that
+  // says this was a refusal rather than a bug.
+  override name = "DocumentFetchError";
+}
+
+/** Longest stored/returned failure description. */
+const MAX_DETAIL_LENGTH = 300;
+
+function clampDetail(text: string): string {
+  const flat = text.replace(/\s+/g, " ").trim();
+  return flat.length > MAX_DETAIL_LENGTH ? `${flat.slice(0, MAX_DETAIL_LENGTH - 1)}\u2026` : flat;
+}
+
+/**
+ * The `DocumentFetchError` in an error's cause chain, if there is one.
+ *
+ * A refusal on this path is frequently *wrapped* rather than thrown, so an
+ * `instanceof` test on the top-level error is not enough. `cappedStream`
+ * errors the stream with a `DocumentFetchError` and `put` then rejects with an
+ * error of its own carrying that as `cause` — which means the single most
+ * informative failure here, a document over the size cap, was being recorded
+ * as the generic "could not fetch" sentence. Shape is accepted alongside
+ * identity for the reason `asNotionError` accepts it: two copies of this
+ * module in one bundle would silently break an `instanceof`, and the symptom
+ * would be exactly the blindness this exists to remove.
+ */
+function refusalIn(error: unknown): Error | null {
+  let seen = 0;
+  for (let e: unknown = error; e instanceof Error && seen < 5; e = e.cause, seen++) {
+    if (e instanceof DocumentFetchError || e.name === "DocumentFetchError") return e;
+  }
+  return null;
+}
+
+/** True when a failure is a refusal — the expected outcome, not a bug. */
+export function isFetchRefusal(error: unknown): boolean {
+  return refusalIn(error) !== null;
+}
+
+/** First `code` on the error or its causes — undici hangs it on the cause. */
+function codeIn(error: unknown): string | null {
+  let seen = 0;
+  for (let e: unknown = error; e instanceof Error && seen < 5; e = e.cause, seen++) {
+    const code = (e as { code?: unknown }).code;
+    if (typeof code === "string" && code) return code;
+  }
+  return null;
+}
+
+/**
+ * One sentence saying why a fetch did not produce a document.
+ *
+ * Every caller stores this in a `status_detail` column and hands it back to
+ * whoever asked, so the three of them must not each invent their own wording:
+ * `POST /api/documentRequests`, `POST /api/scheduleRequests` and
+ * `request_document`'s unattended path all describe the same failures.
+ *
+ * **The reader is not necessarily signed in.** `ingestion_status` serves
+ * `status_detail` over the public `/mcp` endpoint, which is a weaker premise
+ * than the one `describeSyncError` reasons from, so quoted text is redacted
+ * *and* length-clamped here rather than only redacted. What is quoted is worth
+ * the exposure: every throw site above names a status code, a host, a hop
+ * timeout or a byte cap, and those are the facts that tell a caller whether to
+ * stop retrying — which is the whole point of `request_document` reporting a
+ * refusal instead of swallowing it.
+ *
+ * An unexpected failure is described by stage, name and code rather than
+ * quoted at length, and points at the logs for the rest. In practice there is
+ * only one: `put`, the sole call after the source has answered.
+ */
+export function describeFetchFailure(error: unknown): string {
+  const refusal = refusalIn(error);
+  if (refusal) return clampDetail(redact(refusal.message));
+
+  const name = error instanceof Error && error.name !== "Error" ? error.name : null;
+  const code = codeIn(error);
+  const label = [name, code].filter(Boolean).join(" ");
+  const message = error instanceof Error ? error.message : String(error);
+  return clampDetail(
+    "The source answered but the download did not finish" +
+      (label ? ` (${label})` : "") +
+      (message ? `: ${redact(message)}` : ".") +
+      " This is not a refusal by the source — the deployment logs carry the rest."
+  );
+}
 
 /**
  * What a fetched file is allowed to be, and where it lands.
@@ -255,16 +343,19 @@ async function fetchFollowingRedirects(startUrl: string): Promise<Response> {
 }
 
 /** Aborts the transfer the moment it exceeds the cap, rather than after. */
-function cappedStream(body: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> {
+function cappedStream(
+  body: ReadableStream<Uint8Array>,
+  maxBytes: number
+): ReadableStream<Uint8Array> {
   let seen = 0;
   return body.pipeThrough(
     new TransformStream<Uint8Array, Uint8Array>({
       transform(chunk, controller) {
         seen += chunk.byteLength;
-        if (seen > MAX_UPLOAD_BYTES) {
+        if (seen > maxBytes) {
           controller.error(
             new DocumentFetchError(
-              `Document exceeds the ${Math.round(MAX_UPLOAD_BYTES / 1024 / 1024)} MB limit`
+              `Document exceeds the ${Math.round(maxBytes / 1024 / 1024)} MB limit`
             )
           );
           return;
@@ -302,11 +393,25 @@ export function fileNameFromUrl(
  * One fetcher for every kind, deliberately. Everything above this line — the
  * resolved-address checks, the hand-followed redirects, the cap that aborts
  * mid-transfer — is what a second fetcher would quietly do without.
+ *
+ * `maxBytes` defaults to `MAX_UPLOAD_BYTES` (500 MB), which is what the Blob
+ * store will hold — not what the pipeline downstream can process. A caller
+ * with a tighter ceiling passes it here rather than growing a second fetcher
+ * for the same reason `DocumentKind` is a parameter: add a bound, never a
+ * fetcher. `request_document`'s unattended path passes the parse ceiling,
+ * because with no human watching, a PDF too large for `MARKDOWN_MODEL` would
+ * otherwise transfer in full, write to Blob, start a workflow and only then
+ * die as a `FatalError` inside `createMarkdown`.
+ *
+ * Both bounds honour it: the declared `content-length`, which refuses before a
+ * byte moves when the source is honest about the size, and `cappedStream`,
+ * which is what actually enforces it when the source is chunked or lying.
  */
 export async function downloadToBlob(
   url: string,
   fileName: string,
-  kind: DocumentKind
+  kind: DocumentKind,
+  maxBytes: number = MAX_UPLOAD_BYTES
 ): Promise<UploadedFile> {
   const res = await fetchFollowingRedirects(url);
 
@@ -318,15 +423,15 @@ export async function downloadToBlob(
   }
 
   const declared = Number(res.headers.get("content-length"));
-  if (Number.isFinite(declared) && declared > MAX_UPLOAD_BYTES) {
+  if (Number.isFinite(declared) && declared > maxBytes) {
     throw new DocumentFetchError(
       `Document is ${Math.round(declared / 1024 / 1024)} MB, over the ` +
-        `${Math.round(MAX_UPLOAD_BYTES / 1024 / 1024)} MB limit`
+        `${Math.round(maxBytes / 1024 / 1024)} MB limit`
     );
   }
   if (!res.body) throw new DocumentFetchError("Source returned an empty response");
 
-  const blob = await put(kind.pathname(fileName), cappedStream(res.body), {
+  const blob = await put(kind.pathname(fileName), cappedStream(res.body, maxBytes), {
     access: "public",
     addRandomSuffix: false,
     contentType: kind.contentTypeFor(fileName),

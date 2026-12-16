@@ -1,0 +1,431 @@
+/**
+ * Is the auto-ingest gate still a gate?
+ *
+ *   pnpm verify:publishers
+ *
+ * `request_document` will, with `autoIngest: true`, fetch a URL from inside the
+ * deployment and start a full ingestion — one Sonnet parse and roughly eighty
+ * Haiku calls, ending in a document `search_docs` cites with a blob URL. `/mcp`
+ * is public, so the only thing bounding *what* can enter the corpus that way is
+ * the host allowlist in lib/publishers.ts. A secret would bound who; it would
+ * not bound what, which is the half that matters.
+ *
+ * Everything here is pure: no network, no credentials, no database. Three
+ * sections, because three separate pieces have to hold:
+ *
+ *   1. **The allowlist matches exactly.** A suffix match would let
+ *      `aer.gov.au.evil.com` through — a host an attacker owns outright. This
+ *      is the assertion the file exists for.
+ *   2. **A URL already ingested is recognised.** Production carries two
+ *      byte-identical duplicate pairs that a browser's `-2`/`-3` download
+ *      suffix walked straight past the name check, so matching on the name
+ *      alone is known-insufficient.
+ *   3. **The parse ceiling actually binds.** `downloadToBlob`'s default cap is
+ *      `MAX_UPLOAD_BYTES` (500 MB) while the parse dies above ~23 MB, so if the
+ *      tighter bound ever stops being the one passed, the only symptom is a
+ *      provider error deep inside `createMarkdown` on a file already in Blob.
+ *   4. **A failure says which failure it was.** The reason is written once, to
+ *      `status_detail`, and read back months later; a sentence that fits every
+ *      cause equally is the same as having stored nothing. A row from
+ *      2026-09-16 reading "Could not fetch the document" is what this section
+ *      was written from.
+ *   5. **An unattended ingest cannot overwrite a human's pending request.** It
+ *      could: the duplicate branch resolved that row and repointed its
+ *      `source_url` at the caller's URL, so a model could approve a review item
+ *      and silently change which document it was for. The decision now lives in
+ *      `pendingDuplicateAction` precisely so a pure check can reach it — the
+ *      rest of that branch is control flow in the tool body, which this file
+ *      cannot see.
+ *   6. **A claim left by a dead run is not "already ingesting".** The
+ *      concurrency guard refuses a second caller by colliding on
+ *      `ingestion_runs`' primary key, and nothing clears that row on failure —
+ *      so the refusal claimed a document was on its way for as long as the row
+ *      stood, while `ingestion_status` read the same row and said the run had
+ *      failed. `claimState` is the reconciliation, and like the one above it is
+ *      pure so that this file can reach it.
+ */
+import {
+  AUTO_INGEST_HOSTS,
+  AUTO_INGEST_PUBLISHERS,
+  isAutoIngestable,
+  publisherForUrl,
+} from "@/lib/publishers";
+import {
+  matchIngestedUrl,
+  normalizeSourceUrl,
+  pendingDuplicateAction,
+} from "@/lib/documentRequests";
+import { MARKDOWN_MODEL, maxInlinePdfBytes } from "@/lib/models";
+import { MAX_UPLOAD_BYTES } from "@/lib/upload";
+import { claimState, ingestionVerdict } from "@/lib/ingestSteps";
+import {
+  DocumentFetchError,
+  describeFetchFailure,
+  isFetchRefusal,
+} from "@/lib/fetchDocument";
+
+let failed = false;
+const fail = (message, detail) => {
+  failed = true;
+  console.log(`FAIL  ${message}${detail ? `\n      ${detail}` : ""}`);
+};
+const pass = (message) => console.log(`ok    ${message}`);
+const check = (message, ok, detail) => (ok ? pass(message) : fail(message, detail));
+
+// ---------------------------------------------------------------------------
+console.log("\nThe allowlist");
+// ---------------------------------------------------------------------------
+
+check(
+  "the allowlist is not empty",
+  AUTO_INGEST_PUBLISHERS.length > 0,
+  "an empty list would make every autoIngest request queue, which is safe but silently useless"
+);
+
+check(
+  "an allowlisted host is ingestable",
+  isAutoIngestable("https://www.aer.gov.au/-/media/files/some-document.pdf"),
+  `AUTO_INGEST_HOSTS = ${AUTO_INGEST_HOSTS.join(", ")}`
+);
+
+check(
+  "the publisher is named, so a response can say whose document it is",
+  publisherForUrl("https://www.aer.gov.au/x.pdf")?.name?.length > 0
+);
+
+// The whole reason the match is `===` and not `endsWith`.
+for (const hostile of [
+  "https://aer.gov.au.evil.com/x.pdf",
+  "https://www.aer.gov.au.evil.com/x.pdf",
+  "https://notaer.gov.au/x.pdf",
+  "https://evil.com/?u=https://www.aer.gov.au/x.pdf",
+  "https://evil.com/www.aer.gov.au/x.pdf",
+  "https://evil.com#www.aer.gov.au",
+]) {
+  check(`refused: ${hostile}`, !isAutoIngestable(hostile));
+}
+
+check(
+  "http:// is refused even on an allowlisted host",
+  !isAutoIngestable("http://www.aer.gov.au/x.pdf"),
+  "a cleartext fetch is interceptable, and the corpus cites what comes back as a regulatory source"
+);
+
+// Measured, not assumed: the deployment gets 403 from Cloudflare on every
+// aemo.com.au path, static PDFs included. Listing a host is a claim this app
+// can reach it, so a host it cannot reach does not belong here even though the
+// documents would be welcome. See the header of lib/publishers.ts.
+for (const aemo of [
+  "https://www.aemo.com.au/-/media/files/some-procedure.pdf",
+  "https://aemo.com.au/x.pdf",
+  "https://dev.aemo.com.au/x.pdf",
+]) {
+  check(`AEMO is absent: ${aemo}`, !isAutoIngestable(aemo));
+}
+
+// A malformed URL is a caller mistake, not a crash: `request_document` is
+// unauthenticated, and a throw here would surface as a tool error rather than
+// as the queued request the contract promises.
+for (const junk of ["", "not a url", "://", "https://", "javascript:alert(1)", "file:///etc/passwd"]) {
+  let threw = false;
+  let result = null;
+  try {
+    result = isAutoIngestable(junk);
+  } catch {
+    threw = true;
+  }
+  check(`malformed input returns false rather than throwing: ${JSON.stringify(junk)}`, !threw && result === false);
+}
+
+// ---------------------------------------------------------------------------
+console.log("\nHave we already ingested this URL?");
+// ---------------------------------------------------------------------------
+
+const indexed = [
+  { name: "frc-b2b-system-interface-definitions-v54-clean.pdf", sourceUrl: "https://www.aer.gov.au/files/frc-b2b.pdf" },
+  { name: "guide-to-cdr-apis.pdf", sourceUrl: null },
+];
+
+check(
+  "the same URL is recognised",
+  matchIngestedUrl("https://www.aer.gov.au/files/frc-b2b.pdf", indexed) ===
+    "frc-b2b-system-interface-definitions-v54-clean.pdf"
+);
+check(
+  "a tracking query does not make it a different document",
+  matchIngestedUrl("https://www.aer.gov.au/files/frc-b2b.pdf?utm_source=x", indexed) !== null
+);
+check(
+  "a trailing slash does not make it a different document",
+  matchIngestedUrl("https://www.aer.gov.au/files/frc-b2b.pdf/", indexed) !== null
+);
+check(
+  "a different path on the same host is a different document",
+  matchIngestedUrl("https://www.aer.gov.au/files/other.pdf", indexed) === null,
+  "AEMO publishes the same basename under several paths, so the path has to count"
+);
+check(
+  "a row with no source_url never matches",
+  matchIngestedUrl("https://www.aer.gov.au/files/anything.pdf", [{ name: "x.pdf", sourceUrl: null }]) === null,
+  "every pre-existing upload has a null source_url; treating null as a wildcard would block every new URL"
+);
+check("a malformed URL normalises to null rather than throwing", normalizeSourceUrl("not a url") === null);
+
+// ---------------------------------------------------------------------------
+console.log("\nThe parse ceiling");
+// ---------------------------------------------------------------------------
+
+const ceiling = maxInlinePdfBytes(MARKDOWN_MODEL);
+check(
+  "the parse model declares an inline ceiling",
+  typeof ceiling === "number" && ceiling > 0,
+  `maxInlinePdfBytes(${MARKDOWN_MODEL}) = ${ceiling}`
+);
+check(
+  "the parse ceiling is the binding one, not MAX_UPLOAD_BYTES",
+  typeof ceiling === "number" && ceiling < MAX_UPLOAD_BYTES,
+  `ceiling ${ceiling} vs MAX_UPLOAD_BYTES ${MAX_UPLOAD_BYTES} — if this ever inverts, the cap passed to downloadToBlob stops mattering`
+);
+
+// ---------------------------------------------------------------------------
+console.log("\nDid the ingestion land?");
+// ---------------------------------------------------------------------------
+// The clause that is easy to get wrong is the third: a document with no
+// figures is *correct* when its Markdown marked no figure pages, and
+// `guide-to-cdr-apis.pdf` (59 chunks, 0 figures) is that document.
+
+check(
+  "no uploads row is incomplete",
+  ingestionVerdict({ recorded: false, chunks: 0, figures: 0, markedPages: 0 }).verdict === "incomplete"
+);
+check(
+  "a row with no chunks is incomplete, however cleanly the workflow finished",
+  ingestionVerdict({ recorded: true, chunks: 0, figures: 3, markedPages: 3 }).verdict === "incomplete"
+);
+check(
+  "chunks and figures is complete",
+  ingestionVerdict({ recorded: true, chunks: 98, figures: 60, markedPages: 40 }).verdict === "complete"
+);
+check(
+  "a figureless document whose Markdown marked no figures is complete",
+  ingestionVerdict({ recorded: true, chunks: 59, figures: 0, markedPages: 0 }).verdict === "complete",
+  "guide-to-cdr-apis.pdf is legitimately figureless; demanding figures would report every prose-only document as broken"
+);
+check(
+  "marked pages with no figures stored is incomplete",
+  ingestionVerdict({ recorded: true, chunks: 98, figures: 0, markedPages: 12 }).verdict === "incomplete",
+  "this is the observed silent failure: a parse that wrote markers, and a figure pipeline that stored nothing"
+);
+check(
+  "no figures and no run left to ask is unverified, not either verdict",
+  ingestionVerdict({ recorded: true, chunks: 98, figures: 0, markedPages: null }).verdict === "unverified",
+  "'no diagrams' and 'the figure pipeline did nothing' are indistinguishable without markedPages"
+);
+check(
+  "every verdict explains itself",
+  [
+    { recorded: false, chunks: 0, figures: 0, markedPages: 0 },
+    { recorded: true, chunks: 1, figures: 0, markedPages: null },
+    { recorded: true, chunks: 1, figures: 1, markedPages: 1 },
+  ].every((e) => ingestionVerdict(e).because.length > 10)
+);
+
+// --- 4. Why did it fail? --------------------------------------------------
+// The reason survives in exactly one place, so it has to be the reason and not
+// a category. The case that was wrong in production is the *wrapped* refusal:
+// `cappedStream` errors the stream and `put` rejects with its own error around
+// it, so an `instanceof` test on the top-level error misses the single most
+// informative failure on this path.
+console.log("\nWhy did it fail?");
+
+const refusal = new DocumentFetchError("Source returned 403 Forbidden");
+
+check(
+  "a refusal is quoted, not categorised",
+  describeFetchFailure(refusal) === "Source returned 403 Forbidden",
+  "a caller needs the status code to know whether retrying is pointless"
+);
+check("a refusal is recognised as one", isFetchRefusal(refusal));
+
+const wrapped = new Error("Vercel Blob: upload failed", { cause: refusal });
+check(
+  "a refusal wrapped by the Blob client is still the refusal",
+  describeFetchFailure(wrapped) === "Source returned 403 Forbidden",
+  "this is the regression: `put` rewraps the size-cap refusal and the reason was lost"
+);
+check("a wrapped refusal is recognised as one", isFetchRefusal(wrapped));
+check(
+  "a refusal two causes deep is still found",
+  describeFetchFailure(new Error("outer", { cause: wrapped })) === "Source returned 403 Forbidden"
+);
+
+// Identity can break where shape does not: two copies of lib/fetchDocument in
+// one bundle would defeat `instanceof` and the symptom would be precisely the
+// blindness this file is about.
+class LookalikeError extends Error {
+  name = "DocumentFetchError";
+}
+check(
+  "a refusal is matched by shape as well as identity",
+  describeFetchFailure(new LookalikeError("Document exceeds the 23 MB limit")) ===
+    "Document exceeds the 23 MB limit"
+);
+
+const unexpected = Object.assign(new TypeError("fetch failed"), { code: "ECONNRESET" });
+const described = describeFetchFailure(unexpected);
+check(
+  "an unexpected failure names what threw and its code",
+  described.includes("TypeError") && described.includes("ECONNRESET"),
+  "'Could not fetch the document' is what this replaces"
+);
+check(
+  "an unexpected failure says it was not the source refusing",
+  described.includes("not a refusal") && described.includes("logs"),
+  "otherwise it reads as the source's fault and the operator looks in the wrong place"
+);
+check("an unexpected failure is not reported as a refusal", !isFetchRefusal(unexpected));
+check(
+  "a code on the cause is still found",
+  describeFetchFailure(new Error("terminated", { cause: Object.assign(new Error("x"), { code: "UND_ERR_SOCKET" }) }))
+    .includes("UND_ERR_SOCKET")
+);
+
+// The two bounds that make quoting safe at all, given `ingestion_status`
+// serves this column over the unauthenticated /mcp endpoint.
+check(
+  "a token-shaped string is redacted out of a quoted refusal",
+  !describeFetchFailure(
+    new DocumentFetchError("rejected: Bearer abcdef0123456789abcdef0123")
+  ).includes("abcdef0123456789abcdef0123"),
+  "redaction is the control here, not a belt-and-braces"
+);
+check(
+  "a long message is clamped",
+  describeFetchFailure(new DocumentFetchError("x".repeat(4000))).length <= 300
+);
+check(
+  "a self-referencing cause chain terminates",
+  (() => {
+    const loop = new Error("loop");
+    loop.cause = loop;
+    return typeof describeFetchFailure(loop) === "string";
+  })()
+);
+check(
+  "a non-Error is described rather than thrown on",
+  describeFetchFailure("something went wrong").includes("something went wrong")
+);
+
+// ---------------------------------------------------------------------------
+// 5. An unattended ingest cannot overwrite a human's pending request
+// ---------------------------------------------------------------------------
+console.log("\nWhat may an auto-ingest do to a pending row?");
+
+const AER_PDF = "https://www.aer.gov.au/system/files/2026-08/draft.pdf";
+
+check(
+  "the same URL resolves the row",
+  pendingDuplicateAction(AER_PDF, AER_PDF) === "resolve",
+  "the human asked for this exact document and it is now being ingested"
+);
+check(
+  "the same URL through a query string and trailing slash still resolves",
+  pendingDuplicateAction(AER_PDF + "?utm_source=x", AER_PDF + "/") === "resolve",
+  "normalizeSourceUrl is what decides identity here, not string equality"
+);
+check(
+  "a row with no URL is filled",
+  pendingDuplicateAction(null, AER_PDF) === "fill",
+  "null held no information, so provenance is added rather than replaced"
+);
+check("an empty-string URL is filled", pendingDuplicateAction("   ", AER_PDF) === "fill");
+check(
+  "a DIFFERENT URL is refused",
+  pendingDuplicateAction(
+    "https://www.aer.gov.au/system/files/2025-11/consultation.pdf",
+    AER_PDF
+  ) === "refuse",
+  "two documents under one title is a human's decision, and the stored URL stands"
+);
+check(
+  "a different host is refused",
+  pendingDuplicateAction("https://example.com/draft.pdf", AER_PDF) === "refuse"
+);
+check(
+  "an unparseable stored URL is refused, not treated as empty",
+  pendingDuplicateAction("not a url at all", AER_PDF) === "refuse",
+  "it is still a string someone wrote down; overwriting it would destroy it"
+);
+check(
+  "an unparseable incoming URL is refused",
+  pendingDuplicateAction(AER_PDF, "not a url at all") === "refuse"
+);
+check(
+  "the decision never returns anything but the three it documents",
+  ["resolve", "fill", "refuse"].includes(pendingDuplicateAction(AER_PDF, AER_PDF)) &&
+    ["resolve", "fill", "refuse"].includes(pendingDuplicateAction(null, AER_PDF)) &&
+    ["resolve", "fill", "refuse"].includes(pendingDuplicateAction("x", AER_PDF))
+);
+
+// ---------------------------------------------------------------------------
+console.log("\nWhat does an existing claim row mean?");
+// ---------------------------------------------------------------------------
+// The guard is right to refuse a second run over one document. What it got
+// wrong was the sentence: nothing deletes a claim when a run dies, so "already
+// being ingested" outlived every run that failed. Two tools read the one row
+// and gave opposite answers; this is the half that decides which is true.
+
+check(
+  "a running run is a live claim, and refusing a second one is correct",
+  claimState({ status: "running" }) === "running"
+);
+check(
+  "a pending run counts as live too",
+  claimState({ status: "pending" }) === "running",
+  "it is about to write; a takeover here is the collision the guard exists to stop"
+);
+check(
+  "a failed run is stopped, not in flight",
+  claimState({ status: "failed" }) === "stopped",
+  "this is the regression: it used to report the document as on its way"
+);
+check(
+  "a cancelled run is stopped as well",
+  claimState({ status: "cancelled" }) === "stopped"
+);
+check(
+  "a completed run leaves a leftover row, not a claim",
+  claimState({ status: "completed" }) === "finished",
+  "clearIngestionRun is best-effort, so the row can outlive the document"
+);
+check(
+  "a run the runtime has forgotten is unknown, not stopped",
+  claimState({ status: "unknown" }) === "unknown",
+  "a long-finished success and a run that died are indistinguishable once aged out"
+);
+check(
+  "no progress at all is unknown, not a licence to proceed",
+  claimState(null) === "unknown",
+  "a row with no run id, or a progress read that failed, means this app cannot tell"
+);
+check(
+  "every run status the runtime reports lands in one of the four states",
+  ["pending", "running", "completed", "failed", "cancelled", "unknown"].every((status) =>
+    ["running", "finished", "stopped", "unknown"].includes(claimState({ status }))
+  ),
+  "the statuses are IngestRunStatus in full — a new one must be classified, not defaulted"
+);
+check(
+  "only a live run is ever called live",
+  ["failed", "cancelled", "completed", "unknown"].every(
+    (status) => claimState({ status }) !== "running"
+  ),
+  "the refusal's text is built from this, so a wrong 'running' is a false claim"
+);
+
+console.log(
+  failed
+    ? "\nSome auto-ingest gate checks FAILED."
+    : "\nAll auto-ingest gate checks passed."
+);
+process.exit(failed ? 1 : 0);

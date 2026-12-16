@@ -62,6 +62,114 @@ That third row is the one worth keeping. A wrong secret quietly becoming a queue
 
 The queue is resolved by `POST /api/scheduleRequests`, which is where a queued URL is finally fetched — the same shape as `documentRequests`, and the same reason: approval by a signed-in human is the event that makes a model-supplied URL safe to fetch. The operator can correct the schedule and period on approval, because those two fields are the workbook's identity and a quarter stored under the wrong label is wrong in a way no later query can detect.
 
+## A fourth way in: `autoIngest`, bounded by publisher rather than by credential
+
+`request_document` takes `autoIngest`, and with it the tool does what the rest
+of its contract refuses: fetches the supplied URL from inside the deployment and
+starts `ingestPdf`. What bounds it is not a secret but the host allowlist in
+[lib/publishers.ts](../../lib/publishers.ts), and the asymmetry with
+`submit_schedule` above is deliberate.
+
+`assertPublicHost` already closes the SSRF class on every redirect hop, so what
+is left at risk is public Blob as free file hosting, unauthenticated spend on a
+Sonnet parse plus ~80 Haiku calls billed to us through BYOK, and — the one that
+matters — **corpus poisoning**: a planted PDF becoming a cited regulatory
+source, handed back by `search_docs` with a blob URL attached. A secret does not
+bound that. A secret bounds *who* may ingest; only an allowlist bounds *what*
+may be ingested, and anyone holding a leaked secret could still name any URL on
+the internet. So the publisher set is a code-level decision reviewed in a diff
+and is deliberately **not** overridable by a runtime credential.
+
+The outcomes differ from `submit_schedule`'s third row in exactly one place: a
+host that is not on the list **still queues**. Nothing was offered and refused —
+a hostname is not a credential — so the ordinary `request_document` contract
+applies and the response names the permitted hosts rather than erroring.
+
+AEMO is absent from the list, and that is measured rather than cautious: the
+deployment gets `403 Forbidden` from Cloudflare on every `aemo.com.au` path,
+static `/-/media/files/**.pdf` included, in the same minute `aer.gov.au` answers
+normally. Listing a host is a claim this app can reach it. Two further bounds
+travel with the fetch: the max-bytes cap is threaded into `downloadToBlob` as a
+**parameter** (`maxInlinePdfBytes(MARKDOWN_MODEL)`, ~23 MB, against the 500 MB
+`MAX_UPLOAD_BYTES` default) rather than by adding a second fetcher — add a
+bound, never a fetcher — and a URL already recorded in `uploads.source_url`
+(see [db/uploads_source_url.sql](../../db/uploads_source_url.sql)) is reported as
+already ingested instead of parsed again. `pnpm verify:publishers` pins all of it.
+
+**It may not resolve a request a human is still holding.** The first version
+did. On a pending row with the same title it set `status = 'approved'`,
+`resolved_at = NOW()`, cleared `status_detail` and **rewrote `source_url` to the
+caller's URL** — so a model could approve someone's review item and silently
+change which document it was for, with nothing left recording where it had
+pointed. The URL separates the three cases, and `pendingDuplicateAction` in
+[lib/documentRequests.ts](../../lib/documentRequests.ts) is where they live: the
+same URL *resolves* the row (the human asked for this exact document and it is
+now being ingested), a row holding no URL is *filled* (null held no information,
+so provenance is added rather than replaced), and a **different** URL is
+*refused* — two documents are in play under one title and the queue is where a
+human settles that. The decision is pure and separate from the tool precisely so
+an offline check can reach it; the `UPDATE` is written `COALESCE(source_url, …)`
+as well, so a later change to that decision still cannot destroy what a person
+recorded.
+
+**And it claims the document before it starts anything**, with
+`beginIngestionRun`, exactly as `POST /api/upload` does. The public path had no
+concurrency guard at all: `ingestion_runs`' primary key is what stops two
+callers naming one document from running two `ingestPdf` workflows over the same
+chunk ids, and the claim row is also the only durable handle on a run that dies
+*during* the parse — `recordResumePoint` writes a row from inside the workflow,
+which is too late for a parse that never banked. A caller that loses the race is
+told so and the blob it just downloaded is deleted, since every download gets
+its own uuid-prefixed pathname and so cannot touch the live run's copy.
+
+**The failure row is behind the queue cap, which it was not.** The
+`MAX_PENDING_REQUESTS` check sits after the auto-ingest block, so the `INSERT`
+recording a failed fetch bypassed it: a caller naming a host that answers 403
+could grow the pending queue without bound, one distinct title at a time, each
+row looking like an ordinary unreviewed request. Only the `INSERT` is gated — an
+`UPDATE` of a row that already exists adds none — and when the queue is full the
+tool says the failure was *not* recorded rather than implying a review will
+happen.
+
+**And a claim left by a dead run is not a run in flight.** The claim above
+closed the concurrency hole and opened a smaller one, found by trying to
+recover a real run. Nothing deletes an `ingestion_runs` row when a run fails —
+`clearIngestionRun` is called only from a successful `recordUpload` — so the
+row a dead run leaves behind is, to `isConcurrentIngestion`, indistinguishable
+from a live claim, and it never expires. `wrun_01M9WP56Q87RGM57W7B362C83A`
+failed at `extractGraph` in an Aura outage after banking its Markdown, and
+`request_document` then reported that document as *already being ingested*
+while `ingestion_status`, reading the same row, reported the run failed at
+"Extracting graph" and resumable. Two tools, one row, opposite answers, and the
+one a model is told to trust was the wrong one. Note the direction, which is
+the dangerous one: not a visible gap but a confident claim that the document is
+on its way.
+
+The row names its run and the runtime knows what became of it, so
+`claimState` in [lib/ingestSteps.ts](../../lib/ingestSteps.ts) asks rather than
+assumes, and the refusal says which of the four it is. `unknown` is a state of
+its own because a run the runtime has aged out could be either — a long-ago
+success or something that died five minutes ago — and "I cannot tell" is the
+only answer that is right both ways.
+
+**It does not take the claim over on a timer**, which is the obvious next move
+and is wrong twice. A stale row's `markdown_url` is the banked parse, the one
+thing that makes the run finishable without re-paying for Sonnet, and a
+takeover overwrites exactly that — the rows eligible for takeover are the ones
+worth keeping. And the bound would have to exceed the longest a healthy run can
+sit between writes, which is the `createMarkdown` gap: the same parse that has
+no `abortSignal`, no `maxRetries` override and no elapsed-time log, so there is
+no distribution to size a bound against. This repository already paid for that
+lesson on `INFERENCE_TIMEOUT_MS` — size a cap from a measurement, not from
+feel, and an instrument that averages over retries cannot measure what you are
+retrying. Bound the parse first; a takeover after that is an arithmetic
+question rather than a guess.
+
+So the document stays claimed until an operator finishes or discards the run on
+the upload page. That is a real limit and the tool now states it, which is the
+whole of the fix: a caller that is told a run stopped can say so, while one
+told the document is on its way cannot.
+
 ## Fetching by URL is the same fetcher
 
 A document the server fetches itself — an approved `request_document`, or an
@@ -72,6 +180,40 @@ the *resolved* addresses on every redirect hop, because a server-side fetch of
 a supplied URL leaves from inside the deployment, where it can reach metadata
 endpoints and anything else not exposed to the internet. A second fetcher would
 lose all of that while looking like it worked. Add a kind; never a fetcher.
+
+## Why a fetch failed is written once, so it has to be the reason
+
+`describeFetchFailure` in [lib/fetchDocument.ts](../../lib/fetchDocument.ts) is
+what every caller stores in `status_detail`: `POST /api/documentRequests`,
+`POST /api/scheduleRequests` and `request_document`'s unattended path. One
+helper rather than a ternary at each site, for two reasons that were both
+found the expensive way.
+
+**A refusal is often wrapped rather than thrown.** `cappedStream` errors the
+stream with a `DocumentFetchError` and `put` then rejects with an error of its
+own carrying it as `cause`, so `error instanceof DocumentFetchError` is false
+for the single most informative failure on this path — a document over the
+size cap. The review queue holds a row from 2026-09-16 reading `Could not
+fetch the document`, and three months on there is no way to tell whether that
+was a 403, a hop timeout or the cap, because the generic sentence fits all
+three. The cause chain is walked now, and shape is accepted alongside identity
+for the reason `asNotionError` accepts it.
+
+**And the reader is not necessarily signed in.** `ingestion_status` serves
+`status_detail` over the public `/mcp` endpoint, which is a weaker premise than
+the one [`describeSyncError`](../../lib/syncErrors.ts) reasons from — that the
+only reader is an operator who can already see the logs. So quoted text is
+redacted *and* length-clamped here, and an unexpected failure is described by
+stage, name and code rather than quoted at length. What is quoted is worth the
+exposure: every throw site in that file names a status code, a host, a hop
+timeout or a byte cap, and those are exactly the facts that tell a caller to
+stop retrying.
+
+`resolved_at` is set on a failed row as well as an approved one. Without it the
+row renders as "not yet resolved" — open, waiting, when nothing is going to
+pick it up — and the failure has no timestamp at all. `resolveScheduleRequest`
+had always done this for the sibling table; `document_requests` was the one
+that drifted.
 
 ## Do not use `onUploadCompleted`
 
