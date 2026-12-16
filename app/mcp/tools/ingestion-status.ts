@@ -8,6 +8,7 @@ import {
   MAX_TITLE_LENGTH,
   MISSING_SOURCE_URL_MESSAGE,
   MISSING_TABLE_MESSAGE,
+  normalizeSourceUrl,
   normalizeTitle,
   type DocumentRequestStatus,
 } from "@/lib/documentRequests";
@@ -19,6 +20,7 @@ import { countsByDocument } from "@/lib/figureCounts";
 import { readRunProgress } from "@/lib/runProgress";
 import {
   ingestionVerdict,
+  markedPagesFor,
   type IngestRunProgress,
   type IngestionVerdict,
 } from "@/lib/ingestSteps";
@@ -56,6 +58,14 @@ import { normalizeName } from "@/lib/upload";
 
 /** Postgres surfaces a malformed id by type, not by returning no rows. */
 const ID_SHAPE = /^[0-9a-f-]{6,36}$/i;
+
+/**
+ * A workflow run id as the runtime issues it. Separate from `ID_SHAPE`, which
+ * is a `document_requests.id` (a uuid prefix) and does not match a `wrun_…`
+ * at all — so a caller quoting the run id the tool's own description asks for
+ * used to reach the runtime only if some request row happened to carry it.
+ */
+const RUN_ID_SHAPE = /^wrun_[0-9a-z]+$/i;
 
 interface RequestRow {
   id: string;
@@ -173,27 +183,14 @@ export function registerIngestionStatusTool(server: McpServer) {
 
         const uploads = uploadRows as UploadRow[];
 
-        // Candidate document names: anything the query itself names, plus the
-        // title of every request that matched it — an approved request stores
-        // the file name it was fetched as, and the two are rarely identical.
-        const names = uploads.map((row) => row.name);
-        const wanted = [trimmed, ...requests.map((r) => r.title)];
-        const matched = new Set<string>();
-        for (const term of wanted) {
-          const exact = names.find((name) => normalizeName(name) === normalizeName(term));
-          if (exact) {
-            matched.add(exact);
-            continue;
-          }
-          for (const match of matchIndexedDocuments(term, names).slice(0, 3)) {
-            matched.add(match.name);
-          }
-        }
-
         // Runs worth reading: the one each request started, plus the query
-        // itself when it looks like a run id and matched nothing else.
+        // itself when it is an id and nothing else claimed it. Read before the
+        // documents, because a completed run names the document it was about
+        // and that name is one of the ways a document is found at all.
         const runIds = new Set(requests.map((r) => r.run_id).filter((id): id is string => !!id));
-        if (runIds.size === 0 && requests.length === 0 && ID_SHAPE.test(trimmed)) {
+        if (RUN_ID_SHAPE.test(trimmed)) {
+          runIds.add(trimmed);
+        } else if (runIds.size === 0 && requests.length === 0 && ID_SHAPE.test(trimmed)) {
           runIds.add(trimmed);
         }
         const runs = (
@@ -207,16 +204,66 @@ export function registerIngestionStatusTool(server: McpServer) {
           )
         ).filter((run): run is IngestRunProgress => run !== null);
 
-        // `markedPages` decides whether a document with no figures is correct
-        // or broken, and only a run that is still known reports it. One run per
-        // query in practice, so the first that carries a figure report wins.
-        const markedPages =
-          runs.find((run) => run.outcome?.figureReport)?.outcome?.figureReport?.markedPages ?? null;
+        // Candidate document names, from three directions, because the query
+        // forms the tool's own description invites are not all text:
+        //
+        //   1. text — the query, plus the title of every request that matched
+        //      it. An approved request stores the file name it was fetched as,
+        //      and the two are rarely identical.
+        //   2. the run — a completed run's return value names its document.
+        //      This is what a request id or a run id used to lack entirely:
+        //      both returned the run, 9/9 completed, and `documents: []`,
+        //      which is this tool's way of saying *not searchable*. A caller
+        //      following the description's own advice therefore re-requested a
+        //      document that was already indexed, and by then `recordUpload`
+        //      had cleared the claim row, so nothing refused the second
+        //      ingest. The AER names its files nothing like its documents, so
+        //      this bit hardest on exactly the documents the tool asks for.
+        //   3. the URL — `uploads.source_url` against the request's own, both
+        //      through `normalizeSourceUrl`, which is the comparison
+        //      `request_document` already uses to recognise a re-ingest. This
+        //      survives a run the runtime has aged out; it matches nothing
+        //      while db/uploads_source_url.sql is unapplied, which is the
+        //      column's documented degraded state rather than a failure.
+        const names = uploads.map((row) => row.name);
+        const wanted = [trimmed, ...requests.map((r) => r.title)];
+        const matched = new Set<string>();
+        for (const term of wanted) {
+          const exact = names.find((name) => normalizeName(name) === normalizeName(term));
+          if (exact) {
+            matched.add(exact);
+            continue;
+          }
+          for (const match of matchIndexedDocuments(term, names).slice(0, 3)) {
+            matched.add(match.name);
+          }
+        }
+        for (const run of runs) {
+          const named = run.outcome?.fileName;
+          if (!named) continue;
+          const exact = names.find((name) => normalizeName(name) === normalizeName(named));
+          if (exact) matched.add(exact);
+        }
+        const wantedUrls = new Set(
+          requests
+            .map((r) => (r.source_url ? normalizeSourceUrl(r.source_url) : null))
+            .filter((url): url is string => url !== null)
+        );
+        if (wantedUrls.size > 0) {
+          for (const row of uploads) {
+            const indexed = row.source_url ? normalizeSourceUrl(row.source_url) : null;
+            if (indexed && wantedUrls.has(indexed)) matched.add(row.name);
+          }
+        }
 
         const documents: DocumentReport[] = [...matched].map((name) => {
           const row = uploads.find((u) => u.name === name)!;
           const chunks = Number(row.chunks);
           const figures = counts?.figures.get(name) ?? 0;
+          // From the run that was about *this* document, never from whichever
+          // run the query happened to match — see `markedPagesFor` for the two
+          // contradictory verdicts the shared scalar produced for one row.
+          const markedPages = markedPagesFor(name, runs);
           // A failed index scan reports zero figures for every document, which
           // reads exactly like a figure pipeline that did nothing — so it is
           // reported as unverified rather than run through the verdict at all.

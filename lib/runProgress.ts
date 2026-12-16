@@ -150,12 +150,26 @@ async function readOutcome(
     const value = (await run.returnValue) as IngestRunOutcome | undefined;
     if (!value || typeof value !== "object") return null;
 
-    // Only the two reports are forwarded. The rest of a workflow's return
-    // value is counts the progress card already has, and forwarding it
-    // wholesale would ship whatever a future workflow happens to return.
-    const { figureReport, processReport } = value;
-    if (!figureReport && !processReport) return null;
-    return { figureReport, processReport };
+    // Only the file name and the two reports are forwarded. The rest of a
+    // workflow's return value is counts the progress card already has, and
+    // forwarding it wholesale would ship whatever a future workflow happens
+    // to return.
+    //
+    // `fileName` is here because it is the join: it says which document this
+    // run's figure report is about. Without it `ingestion_status` had to guess,
+    // and applied one run's marked-page count to every document in the
+    // response — see `markedPagesFor`. Both `ingestPdf` and `resumeIngest`
+    // return it; a workflow that does not simply cannot be paired.
+    const { fileName, figureReport, processReport } = value;
+    // A run that names its document is worth forwarding even with no reports:
+    // the name alone is what lets a figureless document be attributed, and
+    // returning null for it would put the guess straight back.
+    if (!fileName && !figureReport && !processReport) return null;
+    return {
+      ...(typeof fileName === "string" && fileName ? { fileName } : {}),
+      figureReport,
+      processReport,
+    };
   } catch (error) {
     // Never let the outcome cost the progress: a run whose return value cannot
     // be hydrated has still finished, and the steps above say so.

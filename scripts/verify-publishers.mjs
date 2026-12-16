@@ -43,6 +43,14 @@
  *      stood, while `ingestion_status` read the same row and said the run had
  *      failed. `claimState` is the reconciliation, and like the one above it is
  *      pure so that this file can reach it.
+ *   7. **A document is judged by its own run.** `ingestion_status` took one
+ *      `markedPages` from the first run in the result set and applied it to
+ *      every document in the response, so one guideline reported both
+ *      `complete` and `incomplete` from the same row, minutes apart, with the
+ *      *other* document's reason attached. `markedPagesFor` pairs a document
+ *      with the run that names it; this section pins both directions, since a
+ *      pairing that is merely eager would put the shared scalar back under a
+ *      different name.
  */
 import {
   AUTO_INGEST_HOSTS,
@@ -57,7 +65,7 @@ import {
 } from "@/lib/documentRequests";
 import { MARKDOWN_MODEL, maxInlinePdfBytes } from "@/lib/models";
 import { MAX_UPLOAD_BYTES } from "@/lib/upload";
-import { claimState, ingestionVerdict } from "@/lib/ingestSteps";
+import { claimState, ingestionVerdict, markedPagesFor } from "@/lib/ingestSteps";
 import {
   DocumentFetchError,
   describeFetchFailure,
@@ -421,6 +429,79 @@ check(
     (status) => claimState({ status }) !== "running"
   ),
   "the refusal's text is built from this, so a wrong 'running' is a false claim"
+);
+
+// ---------------------------------------------------------------------------
+console.log("\nWhich run is this document's run?");
+// ---------------------------------------------------------------------------
+
+// The two runs from the measurement in lib/ingestSteps: same workbook of
+// guidelines, ingested the same night, differing in exactly the field that
+// decides a figureless document's verdict.
+const transmission = "Ring-fencing guideline (electricity transmission) - version 5 - Feb 2025_1.pdf";
+const distribution = "Ring-fencing guideline (electricity distribution) - version 4 - Feb 2025.pdf";
+const runs = [
+  { outcome: { fileName: distribution, figureReport: { markedPages: 0 } } },
+  { outcome: { fileName: transmission, figureReport: { markedPages: 1 } } },
+];
+
+check(
+  "a document takes the marked-page count from the run that names it",
+  markedPagesFor(transmission, runs) === 1,
+  "the distribution run is first in the list and reports 0; order must not decide this"
+);
+check(
+  "...and its sibling takes its own, not the first one found",
+  markedPagesFor(distribution, runs) === 0
+);
+check(
+  "a document no run names is not judged against another's count",
+  markedPagesFor("guide-to-cdr-apis.pdf", runs) === null,
+  "null is what ingestionVerdict reports as unverified — the honest answer, not a figure failure"
+);
+check(
+  "the two measured verdicts no longer contradict each other",
+  ingestionVerdict({
+    recorded: true,
+    chunks: 42,
+    figures: 0,
+    markedPages: markedPagesFor(transmission, runs),
+  }).verdict === "incomplete" &&
+    ingestionVerdict({
+      recorded: true,
+      chunks: 47,
+      figures: 0,
+      markedPages: markedPagesFor(distribution, runs),
+    }).verdict === "complete",
+  "transmission marked a page and stored no figure; distribution marked none, so having none is right"
+);
+check(
+  "names are compared the way ingestion_runs is keyed, not byte for byte",
+  markedPagesFor(`  ${transmission.toUpperCase()}  `, runs) === 1,
+  "a file name reaches this from the uploads row, the run's return value and the query"
+);
+check(
+  "a run carrying a report but no name pairs with nothing",
+  markedPagesFor(transmission, [{ outcome: { figureReport: { markedPages: 7 } } }]) === null,
+  "this is the old behaviour exactly: an unattributed count applied to whoever asked"
+);
+check(
+  "a run that names this document but carries no report is not a zero",
+  markedPagesFor(transmission, [{ outcome: { fileName: transmission } }]) === null,
+  "zero means the Markdown marked no figures, which is a claim; absent means nobody said"
+);
+check(
+  "no runs at all is null, not a verdict",
+  markedPagesFor(transmission, []) === null
+);
+check(
+  "a run with no outcome does not throw",
+  markedPagesFor(transmission, [{ outcome: null }, ...runs]) === 1,
+  "an incomplete or aged-out run sits in the same array as a completed one"
+);
+check(
+  "an empty file name matches no run",
+  markedPagesFor("   ", runs) === null
 );
 
 console.log(

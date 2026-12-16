@@ -1,5 +1,6 @@
 import type { FigureReport } from "@/lib/figures";
 import type { ProcessReport } from "@/lib/processes";
+import { normalizeName } from "@/lib/upload";
 
 // Shared vocabulary for reporting ingestion progress, used by
 // `GET /api/uploadStatus` and by the upload page that polls it.
@@ -233,8 +234,76 @@ export interface IngestStepProgress {
  * re-scan has no figure report, and a graph rebuild has neither.
  */
 export interface IngestRunOutcome {
+  /**
+   * The document this run was about, straight from the workflow's own return
+   * value. It is the join: a figure report and the name of the document it
+   * describes come out of the same object, so they cannot be paired with the
+   * wrong document — see `markedPagesFor`.
+   *
+   * Optional because a run whose return value predates this field, or a
+   * workflow that returns no file name, still reports its two reports. Absent
+   * means "cannot be paired", never "pairs with whatever asked".
+   */
+  fileName?: string;
   figureReport?: FigureReport;
   processReport?: ProcessReport;
+}
+
+// ---------------------------------------------------------------------------
+// A document is judged by its own run, not by whichever run the query matched
+// ---------------------------------------------------------------------------
+// `markedPages` decides whether a document with no figures is correct or
+// broken, and `ingestion_status` used to take one scalar for the whole
+// response — the first run in the result set that carried a figure report —
+// and apply it to every document in it. Its own comment admitted the premise:
+// "one run per query in practice". That is false whenever a query matches two
+// documents, which is the normal case for a family of guidelines.
+//
+// Measured, same database, minutes apart, nothing ingested in between, only
+// the query text different:
+//
+//   query "Ring-fencing guideline (electricity transmission) - version 5 - Feb 2025_1.pdf"
+//     -> both runs match; the distribution run's report wins (markedPages 0)
+//     -> transmission v5: complete, "the Markdown marked no figures"
+//   query "electricity transmission) - version 5 - Feb 2025_1"
+//     -> only the transmission run matches (markedPages 1)
+//     -> transmission v5: incomplete, "the Markdown marked 1 page(s)"
+//
+// One document, one row, both verdicts, with contradictory reasons — and the
+// reason given was not even its own. Earlier verdict bugs were wrong in one
+// direction each, which at least let a reader tell which way to discount them;
+// this was wrong in both directions and non-deterministic, which removes that.
+//
+// So a document takes `markedPages` only from a run whose outcome names it.
+// Where no run names it, the answer is null, which `ingestionVerdict` already
+// reports as `unverified` — the honest answer, and the one that was always
+// given for a document whose run has aged out.
+
+/**
+ * The marked-page count for one document, from the run that was about it.
+ *
+ * Names are compared through `normalizeName`, the same rule `ingestion_runs`
+ * is keyed on, because a file name reaches this from three directions (the
+ * `uploads` row, the workflow's return value and the query) and case and
+ * surrounding whitespace differ between them.
+ *
+ * Returns null when no run names this document, when the naming run carries no
+ * figure report, or when a run carries a report but no name. Null is not a
+ * missing figure: it is this app declining to judge a figureless document
+ * against a count it cannot attribute.
+ */
+export function markedPagesFor(
+  fileName: string,
+  runs: readonly { outcome: IngestRunOutcome | null }[]
+): number | null {
+  const key = normalizeName(fileName);
+  if (!key) return null;
+  for (const run of runs) {
+    const outcome = run.outcome;
+    if (!outcome?.fileName || !outcome.figureReport) continue;
+    if (normalizeName(outcome.fileName) === key) return outcome.figureReport.markedPages;
+  }
+  return null;
 }
 
 export interface IngestRunProgress {
