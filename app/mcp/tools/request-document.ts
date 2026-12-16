@@ -4,8 +4,8 @@ import { v4 as uuidv4 } from "uuid";
 import { start } from "workflow/api";
 import { sql } from "@/lib/db";
 import {
-  matchIndexedDocuments,
-  matchIngestedUrl,
+  indexedDocumentDecision,
+  matchPendingRequest,
   isDuplicatePendingRequest,
   isMissingTable,
   isMissingSourceUrlColumn,
@@ -15,7 +15,6 @@ import {
   MAX_REASON_LENGTH,
   MAX_TITLE_LENGTH,
   MAX_URL_LENGTH,
-  normalizeTitle,
   pendingDuplicateAction,
 } from "@/lib/documentRequests";
 import {
@@ -159,7 +158,6 @@ export function registerRequestDocumentTool(server: McpServer): void {
     async ({ title, reason, sourceUrl, requestedBy, autoIngest, checkedIndexedDocuments }) => {
       try {
         const trimmed = title.trim();
-        const key = normalizeTitle(trimmed);
 
         // The client is asked to check kb://documents first. Refusing here
         // rather than trusting the flag to be set thoughtfully is the point:
@@ -208,71 +206,76 @@ export function registerRequestDocumentTool(server: McpServer): void {
           indexed = rows.map((row) => ({ name: row.name as string, sourceUrl: null }));
         }
 
-        const matches = matchIndexedDocuments(
-          trimmed,
-          indexed.map((row) => row.name)
-        ).slice(0, 3);
+        // Exact evidence before fuzzy evidence. A URL already recorded in
+        // `uploads.source_url` names *this file*; two byte-identical copies of
+        // one AEMO procedure sit in the corpus under names a browser's
+        // "-2"/"-3" download suffix made distinct, so a file name is not an
+        // identity either — see db/uploads_source_url.sql. Checked for every
+        // caller, not just the unattended one: a request for a document
+        // already held is not worth queueing whoever asks. The precedence and
+        // the bar for refusing are in `indexedDocumentDecision`, which is
+        // where the measurement behind both is recorded.
+        const decision = indexedDocumentDecision(trimmed, url, indexed);
 
-        if (matches.length > 0) {
+        if (decision.kind === "same-document") {
+          const byUrl = decision.via === "url";
           return {
             content: [
               {
                 type: "text" as const,
                 text:
                   `No request was created — the knowledge base already holds ` +
-                  `${matches.length === 1 ? "a document" : "documents"} that may be ` +
-                  `"${trimmed}":\n` +
-                  matches
-                    .map((m) => `- ${m.name} (${Math.round(m.coverage * 100)}% title overlap)`)
-                    .join("\n") +
-                  `\n\nSearch again using that exact name. If none of these is the ` +
-                  `document you mean, call again with a title that distinguishes it.`,
+                  (byUrl
+                    ? `the document at that URL, indexed as "${decision.name}". `
+                    : `"${decision.name}", whose name accounts for every word of ` +
+                      `"${trimmed}". `) +
+                  `Search again using that exact name.` +
+                  (byUrl
+                    ? ""
+                    : ` If you are certain it is a different document, call again ` +
+                      `with its sourceUrl: an exact URL settles what a title cannot. ` +
+                      `Do not pad the title to get past this.`),
               },
             ],
             structuredContent: {
               created: false,
-              reason: "already-indexed",
-              title: trimmed,
-              matches,
-            },
-          };
-        }
-
-        // Exact-URL match, which the title comparison above cannot make. Two
-        // byte-identical copies of one AEMO procedure are already in the
-        // corpus under names a browser's "-2"/"-3" download suffix made
-        // distinct, so the file name is not an identity — see
-        // db/uploads_source_url.sql. Checked for every caller, not just the
-        // unattended one: a request for a document already held is not worth
-        // queueing whoever asks.
-        const ingestedAs = url ? matchIngestedUrl(url, indexed) : null;
-        if (ingestedAs) {
-          return {
-            content: [
-              {
-                type: "text" as const,
-                text:
-                  `No request was created — the knowledge base already holds the ` +
-                  `document at that URL, indexed as "${ingestedAs}". Search again ` +
-                  `using that exact name.`,
-              },
-            ],
-            structuredContent: {
-              created: false,
-              reason: "already-ingested",
+              reason: byUrl ? "already-ingested" : "already-indexed",
               title: trimmed,
               sourceUrl: url,
-              indexedAs: ingestedAs,
+              indexedAs: decision.name,
+              matchedOn: decision.via,
             },
           };
         }
 
-        const pending = (await sql`
-          SELECT id, title, source_url FROM document_requests WHERE status = 'pending'
-        `) as { id: string; title: string; source_url: string | null }[];
+        // Similar names, none of them conclusive. Advisory from here: carried
+        // on whatever response this call ends with rather than ending it,
+        // because a refusal leaves nothing behind and the gap it creates is
+        // invisible — no row, nothing in the review queue, no record that a
+        // document was wanted and turned away. Logged as well, since a call
+        // that proceeds past a near-match is worth being able to find later.
+        const possibleDuplicates = decision.matches;
+        if (possibleDuplicates.length > 0) {
+          console.warn(
+            `[request_document] "${trimmed}" resembles ` +
+              possibleDuplicates
+                .map((m) => `${m.name} (${Math.round(m.coverage * 100)}%)`)
+                .join(", ") +
+              `; proceeding, because no indexed name accounts for all of it`
+          );
+        }
+
+        const pending = (
+          (await sql`
+            SELECT id, title, source_url FROM document_requests WHERE status = 'pending'
+          `) as { id: string; title: string; source_url: string | null }[]
+        ).map((row) => ({ id: row.id, title: row.title, sourceUrl: row.source_url }));
 
         const publisher = url ? publisherForUrl(url) : null;
-        const duplicate = pending.find((row) => normalizeTitle(row.title) === key);
+        // Matched on the URL as well as the title. A queue keyed on prose let
+        // one leading "AER " hold two rows for one file — see
+        // `matchPendingRequest`.
+        const duplicate = matchPendingRequest(trimmed, url, pending);
 
         // What an unattended ingest may do to a row a human is still holding.
         // The reasoning is with `pendingDuplicateAction`; the short version is
@@ -282,7 +285,7 @@ export function registerRequestDocumentTool(server: McpServer): void {
         // return below, which is already the right answer: the queue is where
         // a human picks between two documents sharing a title.
         const onDuplicate =
-          duplicate && url ? pendingDuplicateAction(duplicate.source_url, url) : null;
+          duplicate && url ? pendingDuplicateAction(duplicate.sourceUrl, url) : null;
 
         const willIngest =
           autoIngest === true &&
@@ -618,7 +621,13 @@ export function registerRequestDocumentTool(server: McpServer): void {
                     `ingesting it now as ${uploaded.fileName} (run ${run.runId}). It is ` +
                     `NOT searchable yet — parsing, embedding and graph extraction take a ` +
                     `few minutes. Call ingestion_status with this run id to see whether it ` +
-                    `finished, and do not cite the document until it has.`,
+                    `finished, and do not cite the document until it has.` +
+                    (possibleDuplicates.length > 0
+                      ? ` Note it resembles ${possibleDuplicates
+                          .map((m) => `"${m.name}"`)
+                          .join(", ")} — similar enough to be worth a look, not similar ` +
+                        `enough to be the same document.`
+                      : ""),
                 },
               ],
               structuredContent: {
@@ -630,6 +639,9 @@ export function registerRequestDocumentTool(server: McpServer): void {
                 fileName: uploaded.fileName,
                 runId: run.runId,
                 publisher: publisher?.name ?? null,
+                // Indexed documents with similar names, none of which accounts
+                // for the whole title. Advisory — this ingest went ahead.
+                possibleDuplicates,
               },
             };
           }
@@ -690,6 +702,14 @@ export function registerRequestDocumentTool(server: McpServer): void {
         // at all, while the fetch-failed branch a few lines up has carried one
         // all along. The name clash is the one that matters: it is the only
         // pending state a caller should not try to resolve by itself.
+        if (possibleDuplicates.length > 0) {
+          followUp +=
+            ` The corpus already holds ${possibleDuplicates
+              .map((m) => `"${m.name}"`)
+              .join(", ")}, which may or may not be the same document — worth a ` +
+            `reviewer's glance before approving.`;
+        }
+
         let pendingReason: string | null = null;
         if (autoIngest === true) {
           if (!url) {
@@ -739,6 +759,10 @@ export function registerRequestDocumentTool(server: McpServer): void {
             // The document whose name this one would have overwritten. Named
             // because a caller can act on it: search for that name first.
             clashesWith: nameClash,
+            // Indexed documents with similar names. These no longer refuse the
+            // request — they ride along so the row a human reviews says what it
+            // might duplicate.
+            possibleDuplicates,
           },
         };
       } catch (error) {
