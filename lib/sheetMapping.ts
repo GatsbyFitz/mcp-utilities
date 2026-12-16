@@ -453,12 +453,27 @@ export function mappingProblems(sheet: SheetLike, mapping: SheetMapping): string
             .map((k) => `${k}=row ${mapping.dimensionRows?.[k]}`)
             .join(", ")
         : "";
+      //
+      // Two things that reading cost a whole release to learn. A row that
+      // labels only the *second* group — blank over the first block, "Gas"
+      // over the next — is the commonest shape `dimensionRows` exists for,
+      // and requiring both sides to be non-empty reported it as nothing to
+      // name. And where no row differs, "nothing tells them apart" still does
+      // not say whether the rows above are blank or uniformly labelled: the
+      // first means the dimension is absent from the sheet, the second that
+      // it is stated outside the mapped columns. So every row above the
+      // metrics is accounted for, as a difference or as what both columns
+      // carry.
       const distinguishing: string[] = [];
+      const shared: string[] = [];
       for (let r = 1; r < mapping.metricRow; r++) {
         const left = columnGroupLabel(sheet, r, prior, firstMapped);
         const right = columnGroupLabel(sheet, r, entry.column, firstMapped);
-        if (left && right && left !== right) {
-          distinguishing.push(`row ${r} (${JSON.stringify(left)} vs ${JSON.stringify(right)})`);
+        const show = (v: string | null) => (v ? JSON.stringify(v) : "blank");
+        if (left !== right) {
+          distinguishing.push(`row ${r} (${show(left)} vs ${show(right)})`);
+        } else {
+          shared.push(`row ${r}=${show(left)}`);
         }
       }
       problems.push(
@@ -470,7 +485,8 @@ export function mappingProblems(sheet: SheetLike, mapping: SheetMapping): string
           (namedRows ? `. dimensionRows named ${namedRows}` : "") +
           (distinguishing.length
             ? `. Distinguished by ${distinguishing.join(", ")}`
-            : `. No header row above row ${mapping.metricRow} tells them apart`) +
+            : `. No header row above row ${mapping.metricRow} tells them apart` +
+              (shared.length ? ` (both carry ${shared.join(", ")})` : "")) +
           (mapping.dimensionRows
             ? ""
             : ". If a header row above distinguishes these column groups, name it in dimensionRows")
