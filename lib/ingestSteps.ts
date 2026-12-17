@@ -223,6 +223,110 @@ export interface IngestStepProgress {
   error: { message: string; code: string | null } | null;
   startedAt: string | null;
   completedAt: string | null;
+  /** Last write to the step record. See `attemptTiming`. */
+  updatedAt: string | null;
+  /** When the runtime scheduled the next attempt, if it scheduled one. */
+  retryAfter: string | null;
+  /** When the *current* attempt began, as far as the journal can say. */
+  attemptStartedAt: string | null;
+  /** Which field `attemptStartedAt` came from, and so what it measures. */
+  attemptStartedFrom: AttemptClock | null;
+  /** How long the current attempt has been running, for a running step. */
+  attemptElapsedMs: number | null;
+  /**
+   * True when the only timestamp available is the step's own start on a step
+   * that has been retried, so the elapsed figure covers every attempt.
+   */
+  spansAttempts: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// How long the current attempt has been running
+// ---------------------------------------------------------------------------
+// There is no attempt-scoped timestamp in the workflow journal. A step is one
+// record, updated in place: `attempt` is a counter and `startedAt` is when the
+// step first started, measured not moving across a retry — a wedged
+// createMarkdown reported `attempt: 2` with `startedAt` still at the original
+// start, so the obvious reading of that field is the whole step, not the try
+// now in flight.
+//
+// Two other fields on the same record are closer to the question, and which of
+// them is populated is a property of the world implementation rather than
+// something this code can assert. So rather than pick one and hope:
+//
+//   startedAt   always a lower bound: no attempt began before the step did.
+//   retryAfter  when the runtime scheduled the next attempt. For a step now on
+//               attempt 2 that is when attempt 2 became due.
+//   updatedAt   the last write to the record. For a *running* step the last
+//               write is the one that started the attempt, so it is the
+//               attempt's start; for a finished one it is the finish, which is
+//               why it is only consulted while the step is running.
+//
+// The latest of the candidates that apply wins, because every one of them is a
+// lower bound and the latest lower bound is the tightest. `attemptStartedFrom`
+// names the winner, so a reader can see which clock they are being given
+// instead of inferring it — the same reason `matchedOn` exists on a document.
+//
+// `spansAttempts` is the honest part. Where nothing but `startedAt` is there on
+// a retried step, the elapsed figure is the whole step rather than this
+// attempt, and it is an **over**-estimate. A guard that cancels work for
+// running too long must not read an over-estimate as grounds to act, so the
+// field is reported rather than folded into the number.
+
+/** Where an attempt's start time came from, and therefore what it measures. */
+export type AttemptClock = "step" | "retry" | "write";
+
+export interface AttemptTiming {
+  attemptStartedAt: string | null;
+  attemptStartedFrom: AttemptClock | null;
+  attemptElapsedMs: number | null;
+  spansAttempts: boolean;
+}
+
+export function attemptTiming(
+  step: {
+    status: IngestStepStatus;
+    attempt: number;
+    startedAt: string | null;
+    updatedAt: string | null;
+    retryAfter: string | null;
+  },
+  now: number = Date.now()
+): AttemptTiming {
+  const candidates: { from: AttemptClock; at: string | null }[] = [
+    { from: "step", at: step.startedAt },
+    // Only on a retried step: on the first attempt a retryAfter is the retry
+    // that has not happened yet, which says nothing about the try in flight.
+    { from: "retry", at: step.attempt > 1 ? step.retryAfter : null },
+    { from: "write", at: step.status === "running" ? step.updatedAt : null },
+  ];
+
+  let best: { from: AttemptClock; ms: number } | null = null;
+  for (const candidate of candidates) {
+    if (!candidate.at) continue;
+    const ms = Date.parse(candidate.at);
+    // A timestamp in the future is a schedule, not a start — a step waiting on
+    // a retry carries one, and reading it as the attempt's start would report
+    // negative elapsed time.
+    if (!Number.isFinite(ms) || ms > now) continue;
+    if (!best || ms > best.ms) best = { from: candidate.from, ms };
+  }
+
+  if (!best) {
+    return {
+      attemptStartedAt: null,
+      attemptStartedFrom: null,
+      attemptElapsedMs: null,
+      spansAttempts: false,
+    };
+  }
+
+  return {
+    attemptStartedAt: new Date(best.ms).toISOString(),
+    attemptStartedFrom: best.from,
+    attemptElapsedMs: step.status === "running" ? now - best.ms : null,
+    spansAttempts: step.attempt > 1 && best.from === "step",
+  };
 }
 
 /**
