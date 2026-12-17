@@ -3,6 +3,7 @@ import { getWorld } from "workflow/runtime";
 import { parseStepName, parseWorkflowName } from "workflow/observability";
 import { WorkflowRunNotFoundError } from "workflow/internal/errors";
 import {
+  attemptTiming,
   INGEST_STEPS,
   stepsForWorkflow,
   type IngestRunOutcome,
@@ -48,6 +49,8 @@ interface RawStep {
   error: { message: string; code: string | null } | null;
   startedAt: string | null;
   completedAt: string | null;
+  updatedAt: string | null;
+  retryAfter: string | null;
 }
 
 export async function readRunProgress(runId: string): Promise<IngestRunProgress> {
@@ -89,14 +92,22 @@ export async function readRunProgress(runId: string): Promise<IngestRunProgress>
     const raw =
       steps.get(step.name) ??
       step.aka?.reduce<RawStep | undefined>((found, name) => found ?? steps.get(name), undefined);
+    const status = raw?.status ?? "pending";
+    const attempt = raw?.attempt ?? 1;
+    const startedAt = raw?.startedAt ?? null;
+    const updatedAt = raw?.updatedAt ?? null;
+    const retryAfter = raw?.retryAfter ?? null;
     return {
       name: step.name,
       label: step.label,
-      status: raw?.status ?? "pending",
-      attempt: raw?.attempt ?? 1,
+      status,
+      attempt,
       error: raw?.error ?? null,
-      startedAt: raw?.startedAt ?? null,
+      startedAt,
       completedAt: raw?.completedAt ?? null,
+      updatedAt,
+      retryAfter,
+      ...attemptTiming({ status, attempt, startedAt, updatedAt, retryAfter }),
     };
   });
 
@@ -206,6 +217,11 @@ async function readStepStatuses(runId: string): Promise<Map<string, RawStep>> {
         : null,
       startedAt: step.startedAt?.toISOString() ?? null,
       completedAt: step.completedAt?.toISOString() ?? null,
+      // Carried for `attemptTiming` alone, which is the only thing that can
+      // say how long the *current* attempt has been running rather than how
+      // long the step has.
+      updatedAt: step.updatedAt?.toISOString() ?? null,
+      retryAfter: step.retryAfter?.toISOString() ?? null,
     });
   }
 
@@ -224,6 +240,12 @@ function unknownRun(runId: string): IngestRunProgress {
       error: null,
       startedAt: null,
       completedAt: null,
+      updatedAt: null,
+      retryAfter: null,
+      attemptStartedAt: null,
+      attemptStartedFrom: null,
+      attemptElapsedMs: null,
+      spansAttempts: false,
     })),
     completedCount: 0,
     totalCount: INGEST_STEPS.length,

@@ -70,6 +70,15 @@
  *      token overlap, and this section pins that a sibling never reaches
  *      `certain` while every exact route still does, including when the
  *      sibling scores higher than the real match.
+ *  10. **"How long has this been running" is not a field.** A wedged parse
+ *      reported `attempt: 2` with `startedAt` still at the original start, so
+ *      the step record's own timestamp measures the whole step and not the try
+ *      in flight. `attemptTiming` takes the latest usable lower bound from the
+ *      three timestamps the journal does carry and says which one it used —
+ *      and where the answer can only be the step's own start on a retried step,
+ *      it says the figure spans every attempt. That last flag is the assertion
+ *      this section exists for: an over-estimate read as the current attempt is
+ *      exactly the input that would make a time-based guard act early.
  */
 import {
   AUTO_INGEST_HOSTS,
@@ -87,7 +96,12 @@ import {
 } from "@/lib/documentRequests";
 import { MARKDOWN_MODEL, maxInlinePdfBytes } from "@/lib/models";
 import { MAX_UPLOAD_BYTES } from "@/lib/upload";
-import { claimState, ingestionVerdict, markedPagesFor } from "@/lib/ingestSteps";
+import {
+  attemptTiming,
+  claimState,
+  ingestionVerdict,
+  markedPagesFor,
+} from "@/lib/ingestSteps";
 import {
   DocumentFetchError,
   describeFetchFailure,
@@ -755,6 +769,156 @@ check(
   "nothing indexed means nothing claimed either way",
   matchStatusDocuments([], [ch3], [ch3File], ["www.aer.gov.au/x.pdf"]).certain.length === 0 &&
     matchStatusDocuments([], [ch3], [], []).similar.length === 0
+);
+
+// ---------------------------------------------------------------------------
+// 10. How long has the *current* attempt been running
+// ---------------------------------------------------------------------------
+console.log("\nThe attempt clock says which clock it is");
+
+// Fixed "now" so elapsed figures are arithmetic rather than wall time.
+// 800_000 ms after the wedged parse's own startedAt below: the runtime killed
+// that step at exactly its budget, which is the arithmetic worth pinning.
+const now = Date.parse("2026-12-16T23:11:12.779Z");
+const at = (iso) => Date.parse(iso);
+
+// The measured wedge: createMarkdown on attempt 2, with the step's own start
+// still reading the moment attempt 1 began. 800s is the step budget.
+const wedged = attemptTiming(
+  {
+    status: "running",
+    attempt: 2,
+    startedAt: "2026-12-16T22:57:52.779Z",
+    updatedAt: null,
+    retryAfter: null,
+  },
+  now
+);
+check(
+  "with nothing but the step's own start, a retried step says so",
+  wedged.attemptStartedFrom === "step" && wedged.spansAttempts === true,
+  "attempt 2 and startedAt unmoved is the whole step, not this attempt"
+);
+check(
+  "and the elapsed figure it gives is the step's, which is the longer one",
+  wedged.attemptElapsedMs === 800_000,
+  "the whole step against a 12s attempt: over-estimating is how a guard acts early"
+);
+
+// The same step with the retry the runtime scheduled recorded against it.
+const retried = attemptTiming(
+  {
+    status: "running",
+    attempt: 2,
+    startedAt: "2026-12-16T22:57:52.779Z",
+    updatedAt: null,
+    retryAfter: "2026-12-16T23:11:00.000Z",
+  },
+  now
+);
+check(
+  "a recorded retry is this attempt's own start and is reported as such",
+  retried.attemptStartedFrom === "retry" && retried.spansAttempts === false,
+  "it is the later lower bound, and it is attempt-scoped"
+);
+check(
+  "so the elapsed figure drops to the current attempt",
+  retried.attemptElapsedMs === now - at("2026-12-16T23:11:00.000Z") &&
+    retried.attemptElapsedMs < 13_000,
+  "13s into attempt 2, against 800s since the step began"
+);
+
+// A running step whose last write is the one that started this attempt.
+const written = attemptTiming(
+  {
+    status: "running",
+    attempt: 3,
+    startedAt: "2026-12-16T22:00:00.000Z",
+    updatedAt: "2026-12-16T23:10:12.000Z",
+    retryAfter: "2026-12-16T23:05:00.000Z",
+  },
+  now
+);
+check(
+  "the latest usable bound wins, whichever field it is on",
+  written.attemptStartedFrom === "write" &&
+    written.attemptElapsedMs === now - at("2026-12-16T23:10:12.000Z"),
+  "the write that started the attempt is later than the retry that scheduled it"
+);
+
+// The same record once the step has finished. `updatedAt` is then the finish,
+// so consulting it would report the attempt as starting when it ended.
+const finished = attemptTiming(
+  {
+    status: "completed",
+    attempt: 3,
+    startedAt: "2026-12-16T22:00:00.000Z",
+    updatedAt: "2026-12-16T23:10:12.000Z",
+    retryAfter: "2026-12-16T23:05:00.000Z",
+  },
+  now
+);
+check(
+  "a finished step never takes its start from the write that finished it",
+  finished.attemptStartedFrom === "retry" &&
+    finished.attemptStartedAt === "2026-12-16T23:05:00.000Z",
+  "updatedAt on a completed step is the completion"
+);
+check(
+  "and a step that is not running reports no elapsed time at all",
+  finished.attemptElapsedMs === null,
+  "elapsed means elapsed so far; a finished step has a completedAt instead"
+);
+
+// First attempt: a retryAfter on it is the retry that has not happened.
+const first = attemptTiming(
+  {
+    status: "running",
+    attempt: 1,
+    startedAt: "2026-12-16T23:10:00.000Z",
+    updatedAt: null,
+    retryAfter: "2026-12-16T23:20:00.000Z",
+  },
+  now
+);
+check(
+  "on the first attempt the step's start is the attempt's start",
+  first.attemptStartedFrom === "step" && first.spansAttempts === false,
+  "nothing is being over-estimated when there has only been one try"
+);
+check(
+  "and a scheduled retry in the future is never read as a start",
+  first.attemptElapsedMs === now - at("2026-12-16T23:10:00.000Z"),
+  "reading it would have put the attempt's start 9 minutes from now"
+);
+
+check(
+  "a step with no timestamps reports null rather than zero",
+  (() => {
+    const none = attemptTiming(
+      { status: "pending", attempt: 1, startedAt: null, updatedAt: null, retryAfter: null },
+      now
+    );
+    return (
+      none.attemptStartedAt === null &&
+      none.attemptStartedFrom === null &&
+      none.attemptElapsedMs === null &&
+      none.spansAttempts === false
+    );
+  })(),
+  "zero elapsed would read as a step that has only just begun"
+);
+
+check(
+  "an unparseable timestamp is ignored, not propagated as NaN",
+  (() => {
+    const bad = attemptTiming(
+      { status: "running", attempt: 2, startedAt: "not a date", updatedAt: null, retryAfter: null },
+      now
+    );
+    return bad.attemptStartedAt === null && bad.attemptElapsedMs === null;
+  })(),
+  "NaN compares false against every budget, which would refuse everything silently"
 );
 
 console.log(

@@ -24,6 +24,7 @@ import {
   ingestionVerdict,
   markedPagesFor,
   type IngestRunProgress,
+  type IngestStepProgress,
   type IngestionVerdict,
 } from "@/lib/ingestSteps";
 import { normalizeName } from "@/lib/upload";
@@ -529,6 +530,22 @@ function render(
           (run.currentStepLabel ? `, now: ${run.currentStepLabel}` : "") +
           (run.failedStepLabel ? `, failed at: ${run.failedStepLabel}` : "");
     lines.push(head);
+    // The step in flight, or the one that stopped the run. Its attempt clock is
+    // the only thing in the response that says how long the work now happening
+    // has been happening — `startedAt` on the run is the whole run, and
+    // `startedAt` on the step does not move across a retry.
+    const current =
+      run.steps.find((step) => step.status === "running") ??
+      run.steps.find((step) => step.status === "failed");
+    if (current?.attemptStartedAt) {
+      lines.push(
+        `  ${current.label} — attempt ${current.attempt}, began ${current.attemptStartedAt}` +
+          (current.attemptElapsedMs !== null
+            ? ` (${Math.round(current.attemptElapsedMs / 1000)}s ago)`
+            : "") +
+          `\n  ${attemptClockNote(current)}`
+      );
+    }
     if (run.error) lines.push(`  error: ${run.error.message}`);
     if (run.resumable) {
       lines.push("  The Markdown was saved before it stopped, so it can be retried without re-parsing the PDF.");
@@ -544,6 +561,33 @@ function render(
   }
 
   return lines.join("\n");
+}
+
+/**
+ * What the attempt clock actually measures, in words.
+ *
+ * Said outright rather than left to be inferred, because the four cases differ
+ * in whether the number is this attempt or every attempt, and a reader acting
+ * on "it has been running 900 seconds" needs to know which. The over-estimate
+ * is named as one.
+ */
+function attemptClockNote(step: IngestStepProgress): string {
+  if (step.spansAttempts) {
+    return (
+      `That is the step's own start, which the runtime does not move when it retries, ` +
+      `so it covers all ${step.attempt} attempts and the current one has run for less.`
+    );
+  }
+  switch (step.attemptStartedFrom) {
+    case "retry":
+      return "That is when the runtime scheduled this attempt, so it is this attempt's own start.";
+    case "write":
+      return "That is the last write to the step record, which on a running step is this attempt's start.";
+    case "step":
+      return "This is the first attempt, so the step's start is this attempt's start.";
+    default:
+      return "The journal carries no usable timestamp for this attempt.";
+  }
 }
 
 /** Plain words for the three exact kinds of evidence, for the text rendering. */
