@@ -8,7 +8,7 @@ import { toCitation, citationLine, figureLine, sourceList } from "@/lib/citation
 import { fetchFigureImages } from "@/lib/figureImages";
 import { sparseVector } from "@/lib/sparse";
 import { EMBEDDING_MODEL, EMBEDDING_DIMENSIONS } from "@/lib/embedding";
-import { RERANK_MODEL } from "@/lib/models";
+import { RERANK_MODEL, gatewayByok, warnIfByokMisconfigured } from "@/lib/models";
 
 
 // The rerank provider rejects any single document longer than 32,000 with a
@@ -137,11 +137,15 @@ export function registerSearchDocsTool(server: McpServer): void {
           };
         }
 
+        warnIfByokMisconfigured(RERANK_MODEL);
         const { ranking } = await rerank({
           model: RERANK_MODEL,
           query,
           documents: rerankable.map((c) => capForRerank(c.text)),
           topN: Math.min(topN, rerankable.length),
+          // The gateway serves this model from Bedrock, so an AWS credential
+          // pays for it. Empty when none is set, and the call is unchanged.
+          providerOptions: gatewayByok(RERANK_MODEL),
         });
 
         const results = ranking.map((r, i) => ({

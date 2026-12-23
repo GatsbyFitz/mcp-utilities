@@ -2,7 +2,7 @@ import { FatalError } from "workflow";
 import { generateText } from "ai";
 import {
   MARKDOWN_MAX_OUTPUT_TOKENS,
-  anthropicByok,
+  gatewayByok,
   asMb,
   billsToAnthropic,
   isAnthropicModel,
@@ -57,7 +57,7 @@ export async function createMarkdown(blobUrl: string): Promise<string> {
     ...(isAnthropicModel(model) ? { maxOutputTokens: MARKDOWN_MAX_OUTPUT_TOKENS } : {}),
     // Still through the gateway; billed to our own Anthropic account when a
     // key is set. Empty otherwise, and the log below says which happened.
-    providerOptions: anthropicByok(model),
+    providerOptions: gatewayByok(model),
     messages: [
       {
         role: "user",

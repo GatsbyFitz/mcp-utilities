@@ -115,7 +115,16 @@ export const FIGURE_BOX_MODEL = "google/gemini-3.5-flash-lite";
  *
  * Cohere, not Anthropic, and not by choice: Anthropic publishes no reranker.
  * The same is true of `EMBEDDING_MODEL` in lib/embedding.ts — no embedding
- * model — so those two calls stay where they are whatever the billing says.
+ * model — so neither call can move to Anthropic whatever the billing says.
+ *
+ * It did not follow, and this comment used to say it did, that the billing
+ * was therefore settled. **This call already runs on Bedrock.** The gateway
+ * lists exactly one endpoint for the model, `bedrock | cohere/rerank-v3.5` in
+ * us-east-1, so "Cohere" here names who built it, not who serves it — which
+ * means an AWS credential pays for it and no model id has to change. See
+ * `bedrockByok`. `EMBEDDING_MODEL` is the one that really is stuck: Google
+ * serves it and Bedrock does not, and moving it is a re-index rather than a
+ * string (lib/embedding.ts says what that costs).
  */
 export const RERANK_MODEL = "cohere/rerank-v3.5";
 
@@ -213,6 +222,162 @@ export function billsToAnthropic(model: string): boolean {
 
 export function isAnthropicModel(model: string): boolean {
   return model.startsWith("anthropic/");
+}
+
+/**
+ * Which models the gateway serves **from Bedrock**, and therefore which calls
+ * an AWS credential can pay for.
+ *
+ * A set rather than a prefix test, which is what `isAnthropicModel` can get
+ * away with and this cannot. Bedrock is an *endpoint*, not a namespace: the
+ * gateway serves `cohere/rerank-v3.5` from Bedrock and nothing else, while
+ * `google/…` is not on Bedrock at all. A prefix would be wrong in both
+ * directions — it would offer AWS credentials for a Cohere model Bedrock does
+ * not serve, and withhold them from a Bedrock-served model named anything
+ * else. Membership is checked against the gateway's own endpoint list for the
+ * model, not inferred.
+ *
+ * `RERANK_MODEL` is here because it already *is* a Bedrock call: the gateway
+ * lists exactly one endpoint for it, `bedrock | cohere/rerank-v3.5` in
+ * us-east-1. Nothing about the request changes by adding a credential; only
+ * who is invoiced for it.
+ */
+const BEDROCK_SERVED_MODELS: ReadonlySet<string> = new Set<string>([RERANK_MODEL]);
+
+/** Whether the gateway serves this model from Bedrock. */
+export function servedFromBedrock(model: string): boolean {
+  return BEDROCK_SERVED_MODELS.has(model);
+}
+
+// A type alias rather than an interface, and not by style: TypeScript gives an
+// object type alias an implicit index signature and an interface none, so an
+// interface here is rejected by the AI SDK's `providerOptions`, which is typed
+// as a JSON object. The fix is the declaration, not a cast.
+type BedrockCredential = {
+  accessKeyId: string;
+  secretAccessKey: string;
+  region: string;
+};
+
+/**
+ * The AWS credential, or null when it is not completely configured.
+ *
+ * All three parts or none. A key pair without a region is not a credential
+ * the gateway can use — Bedrock is regional and the model is served from one
+ * region — so a half-set credential degrades to Vercel paying rather than
+ * producing a request that fails. That is the same trade `anthropicByok`
+ * makes, and it is just as silent, which is why `byokConfigWarning` exists
+ * below: absence is a decision, but *partial* configuration is a mistake and
+ * should say so.
+ *
+ * `BEDROCK_REGION` is read ahead of `AWS_REGION` deliberately. Vercel's
+ * functions run on Lambda and the platform may set `AWS_REGION` itself, which
+ * would otherwise decide where our Bedrock calls go by accident.
+ */
+function bedrockCredential(): BedrockCredential | null {
+  const accessKeyId = process.env.AWS_ACCESS_KEY_ID;
+  const secretAccessKey = process.env.AWS_SECRET_ACCESS_KEY;
+  const region = process.env.BEDROCK_REGION || process.env.AWS_REGION;
+  if (!accessKeyId || !secretAccessKey || !region) return null;
+  return { accessKeyId, secretAccessKey, region };
+}
+
+/**
+ * Bill Bedrock-served usage to our own AWS account, through the gateway.
+ *
+ * The sibling of `anthropicByok`, and deliberately the same shape: a fragment
+ * to spread into `providerOptions`, request-scoped rather than a key saved in
+ * the gateway dashboard, empty when unset. Same reason, too — a dashboard
+ * credential is invisible from the call site, so nobody reading the code could
+ * tell who is being billed. This way it is in the diff.
+ *
+ * One thing it does **not** do, which is worth stating because it is the
+ * obvious hope: this does not get a request past an empty gateway balance.
+ * The gateway "requires a positive credit balance for all requests (including
+ * BYOK requests)" — its words, measured as an HTTP 402 in ~36 ms on every call
+ * of a run that never reached a provider. BYOK decides who pays for tokens,
+ * not whether the request is let through.
+ *
+ * The credential is read here and nowhere else, and is never logged.
+ */
+export function bedrockByok(model: string): {
+  gateway?: { byok: { bedrock: BedrockCredential[] } };
+} {
+  if (!servedFromBedrock(model)) return {};
+  const credential = bedrockCredential();
+  if (!credential) return {};
+  return { gateway: { byok: { bedrock: [credential] } } };
+}
+
+/**
+ * The BYOK fragment for whichever provider serves this model — the one a call
+ * site should use.
+ *
+ * Call sites were picking the provider themselves, which worked only while
+ * there was one to pick. Asking the model which account pays for it keeps that
+ * decision in this file, where the model ids are, rather than spread over the
+ * dozen places that call them: a model that moves providers moves its billing
+ * with it, and no call site has to be found and edited.
+ *
+ * Spread it alongside any provider options the call already sends — the keys
+ * do not overlap, since those are named for the *model's* provider (`google`,
+ * `anthropic`) and this one is named `gateway`.
+ */
+export function gatewayByok(model: string): {
+  gateway?:
+    | { byok: { anthropic: { apiKey: string }[] } }
+    | { byok: { bedrock: BedrockCredential[] } };
+} {
+  if (isAnthropicModel(model)) return anthropicByok(model);
+  if (servedFromBedrock(model)) return bedrockByok(model);
+  return {};
+}
+
+/**
+ * Which account pays for this call, for a log line. `null` means Vercel does.
+ *
+ * Both BYOK paths degrade to Vercel silently, on purpose — a missing billing
+ * credential is not a reason to stop ingesting a document — so the only thing
+ * that keeps them honest is saying which way each call went.
+ */
+export function byokProvider(model: string): "anthropic" | "bedrock" | null {
+  if (isAnthropicModel(model)) return billsToAnthropic(model) ? "anthropic" : null;
+  if (servedFromBedrock(model)) return bedrockCredential() ? "bedrock" : null;
+  return null;
+}
+
+/**
+ * A sentence naming a credential that is *partly* configured, or null.
+ *
+ * Absence is a decision and says nothing; a key pair with no region is a
+ * deployment mistake that would otherwise look identical to it — the call
+ * runs, Vercel pays, and the AWS credit that was the whole point goes unused
+ * with nothing in the logs. This is the one case worth a warning.
+ */
+export function byokConfigWarning(model: string): string | null {
+  if (!servedFromBedrock(model) || bedrockCredential()) return null;
+  const hasKeys = Boolean(process.env.AWS_ACCESS_KEY_ID && process.env.AWS_SECRET_ACCESS_KEY);
+  if (!hasKeys) return null;
+  return (
+    `AWS keys are set but no region is: ${model} is served from Bedrock and ` +
+    `Bedrock is regional, so the call will be billed to Vercel. Set BEDROCK_REGION.`
+  );
+}
+
+const warnedAbout = new Set<string>();
+
+/**
+ * Say the above once per process, at a call site that would otherwise swallow
+ * it. Once, because the rerank runs on every single query and a warning
+ * repeated a thousand times is read as noise rather than as the one-line
+ * deployment fix it is.
+ */
+export function warnIfByokMisconfigured(model: string): void {
+  if (warnedAbout.has(model)) return;
+  const warning = byokConfigWarning(model);
+  if (!warning) return;
+  warnedAbout.add(model);
+  console.warn(`[byok] ${warning}`);
 }
 
 export interface MarkdownModelChoice {
