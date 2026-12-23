@@ -2,6 +2,8 @@ import { NextRequest, NextResponse } from "next/server";
 import { getToken } from "next-auth/jwt";
 import { sql } from "@/lib/db";
 import { countsByDocument } from "@/lib/figureCounts";
+import { categoryLabel } from "@/lib/documentCategories";
+import { isMissingCategoryColumn } from "@/lib/documentCategoriesStore";
 
 
 export async function GET(req: NextRequest) {
@@ -14,20 +16,48 @@ export async function GET(req: NextRequest) {
   }
 
   try {
-    const rows = await sql`
-      SELECT
-        id,
-        name,
-        chunks,
-        size_bytes,
-        uploaded_at,
-        blob_url,
-        blob_download_url,
-        blob_path,
-        markdown_url
-      FROM uploads
-      ORDER BY uploaded_at DESC
-    `;
+    // Two spellings of one query, because `category` is added by
+    // db/uploads_category.sql and nothing in this repo creates a column. A
+    // missing column does not raise `relation ... does not exist`, so it needs
+    // its own test — the same obligation `isMissingSourceUrlColumn` carries one
+    // table over. Listing the documents is this route's job and must not stop
+    // because a migration has not been run yet.
+    let rows;
+    try {
+      rows = await sql`
+        SELECT
+          id,
+          name,
+          chunks,
+          size_bytes,
+          uploaded_at,
+          blob_url,
+          blob_download_url,
+          blob_path,
+          markdown_url,
+          category,
+          category_raw
+        FROM uploads
+        ORDER BY uploaded_at DESC
+      `;
+    } catch (error) {
+      if (!isMissingCategoryColumn(error)) throw error;
+      console.warn("[returnKnowledgeBase] uploads.category is absent; run db/uploads_category.sql");
+      rows = await sql`
+        SELECT
+          id,
+          name,
+          chunks,
+          size_bytes,
+          uploaded_at,
+          blob_url,
+          blob_download_url,
+          blob_path,
+          markdown_url
+        FROM uploads
+        ORDER BY uploaded_at DESC
+      `;
+    }
 
 
     // Counted from the vector index, not stored on the row. A figure count is
@@ -87,6 +117,13 @@ export async function GET(req: NextRequest) {
         // yield a figure, however many diagrams the PDF has. Exposed so that
         // is checkable without a blob listing.
         markdownUrl: row.markdown_url ?? null,
+        // The canonical key and the label a person reads. `categoryRaw` is
+        // carried as well, because a row with a raw string and a null
+        // category is a document the model answered for in words the
+        // vocabulary does not hold — which is the one state worth seeing.
+        category: row.category ?? null,
+        categoryLabel: categoryLabel(row.category ?? null),
+        categoryRaw: row.category_raw ?? null,
         figures: figures ? (figures.get(row.name) ?? 0) : null,
         processes: processes ? (processes.get(row.name) ?? 0) : null,
       })),

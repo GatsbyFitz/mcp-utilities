@@ -7,6 +7,7 @@ import { extractGraph } from "./steps/extractGraph";
 import { extractFigures } from "./steps/extractFigures";
 import { embedFigures } from "./steps/embedFigures";
 import { extractProcesses, sourcesFromFigures } from "./steps/extractProcesses";
+import { classifyDocument } from "./steps/classifyDocument";
 import { markResumePoint, type ResumePoint } from "./steps/resumePoint";
 
 export async function ingestPdf(input: IngestInput) {
@@ -23,6 +24,12 @@ export async function ingestPdf(input: IngestInput) {
   // Everything a retry needs, written to the journal before the steps that
   // actually tend to fail. See resumeIngest below.
   await markResumePoint(input.fileName, input.sizeBytes, blob, markdownUrl);
+
+  // What kind of document this is, from the Markdown that is now banked. Its
+  // own step because it is the cheapest call here and a retry of anything
+  // after it must not re-pay for it — and because it never throws, so a
+  // document that cannot be classified is still fully ingested.
+  const classification = await classifyDocument(input.fileName, markdown);
 
   const chunkContexts = await contextualizeChunks(input.fileName, markdown);
   const { chunkCount, title } = await createEmbeddings(input.fileName, blob, markdown, chunkContexts);
@@ -64,7 +71,9 @@ export async function ingestPdf(input: IngestInput) {
     // Null for a browser upload. Set when the server fetched the PDF itself,
     // which is the only case where "have we already ingested this URL?" has an
     // answer — see db/uploads_source_url.sql.
-    input.sourceUrl ?? null
+    input.sourceUrl ?? null,
+    classification.category,
+    classification.categoryRaw
   );
 
   return {
@@ -79,6 +88,10 @@ export async function ingestPdf(input: IngestInput) {
     // it. See FigureReport / ProcessReport.
     figureReport,
     processReport,
+    category: classification.category,
+    // Why it is null, when it is. Carried for the same reason figureReport is:
+    // a zero that cannot explain itself is read as a bug in the pipeline.
+    categoryProblem: classification.problem,
   };
 }
 
@@ -98,6 +111,8 @@ export async function resumeIngest(resume: ResumePoint) {
   "use workflow";
 
   const markdown = await fetchMarkdown(resume.markdownUrl);
+
+  const classification = await classifyDocument(resume.fileName, markdown);
 
   const chunkContexts = await contextualizeChunks(resume.fileName, markdown);
   const { chunkCount, title } = await createEmbeddings(
@@ -132,7 +147,13 @@ export async function resumeIngest(resume: ResumePoint) {
     resume.sizeBytes,
     resume.blob,
     chunkCount,
-    resume.markdownUrl
+    resume.markdownUrl,
+    // Explicitly null, as it always was implicitly: `ingestion_runs` has no
+    // column for the source URL, so a resumed run cannot carry one. Named here
+    // only because the category arguments come after it.
+    null,
+    classification.category,
+    classification.categoryRaw
   );
 
   return {
@@ -147,5 +168,7 @@ export async function resumeIngest(resume: ResumePoint) {
     // it. See FigureReport / ProcessReport.
     figureReport,
     processReport,
+    category: classification.category,
+    categoryProblem: classification.problem,
   };
 }

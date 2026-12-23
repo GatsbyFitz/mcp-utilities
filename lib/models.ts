@@ -91,6 +91,23 @@ export const GRAPH_MODEL = "anthropic/claude-haiku-5-5";
 export const CONTEXT_MODEL = "anthropic/claude-haiku-5-5";
 
 /**
+ * `classifyDocument` — once per document, one closed-vocabulary choice.
+ *
+ * Haiku, and the volume is not why: at one call per document this could
+ * afford anything. It is Haiku because the task is to pick one of six labels
+ * from a list it is handed, with the opening pages in front of it — a short
+ * bounded choice, which is the tier Haiku exists for, and a stronger model
+ * has nothing more to read.
+ *
+ * What it cannot do is invent a seventh. `canonicalCategory` is the check,
+ * after parsing rather than in the schema, for the reason the workflow-steps
+ * rule gives: a constraint a provider drops still rejects the response. An
+ * unrecognised answer is stored as a raw string with a null category, so the
+ * failure is a visible gap rather than a bucket of one.
+ */
+export const CATEGORY_MODEL = "anthropic/claude-haiku-5-5";
+
+/**
  * `extractFigures` — once per page, vision, returning a bounding box.
  *
  * **Deliberately still Gemini**, and the only one that did not move. It

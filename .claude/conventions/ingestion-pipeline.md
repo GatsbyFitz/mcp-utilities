@@ -2,7 +2,7 @@
 
 `POST /api/upload` starts one `ingestPdf` workflow per file via `start()` from `workflow/api`. The workflow ([app/api/upload/workflow.ts](../../app/api/upload/workflow.ts)) is marked `"use workflow"`; every function in [app/api/upload/steps/](../../app/api/upload/steps/) is marked `"use step"`. `withWorkflow()` wraps the Next config, which compiles those directives into the generated routes under `app/.well-known/workflow/v1/` — those files (and `manifest.json`) are build artifacts, entirely gitignored. Never hand-edit them.
 
-Step order: `createMarkdown` (PDF→Markdown) → `createEmbeddings` (Upstash Vector) → `extractGraph` (Neo4j) → `extractFigures`/`embedFigures` → `extractProcesses` → `recordUpload` (Neon Postgres `uploads` table).
+Step order: `createMarkdown` (PDF→Markdown) → `classifyDocument` (what kind of document it is) → `createEmbeddings` (Upstash Vector) → `extractGraph` (Neo4j) → `extractFigures`/`embedFigures` → `extractProcesses` → `recordUpload` (Neon Postgres `uploads` table).
 
 There is no upload step — the browser puts the PDF in Blob before the workflow starts, so `ingestPdf` receives a `BlobInfo` rather than the bytes. See [file-uploads.md](file-uploads.md).
 
@@ -27,6 +27,7 @@ Every model id lives in [lib/models.ts](../../lib/models.ts), and the split in i
 | `PROCESS_MODEL` | `extractProcesses` | `anthropic/claude-sonnet-5-5` | 1 per figure |
 | `GRAPH_MODEL` | `extractGraph` | `anthropic/claude-haiku-5-5` | ~80 per document |
 | `CONTEXT_MODEL` | `contextualizeChunks` | `anthropic/claude-haiku-5-5` | ~80 per document |
+| `CATEGORY_MODEL` | `classifyDocument` | `anthropic/claude-haiku-5-5` | 1 per document |
 | `FIGURE_BOX_MODEL` | `extractFigures` | `google/gemini-3.5-flash-lite` | 1 per marked page |
 
 The parse is the one call that runs **once per document**, so it is the one place a stronger model costs a document rather than a document times eighty. It is also the call the rest of the pipeline is *gated* on rather than fed by: `figurePagesFrom` finds pages to rasterise by scanning this Markdown for `[Figure:` markers, so a parse that omits them yields zero figures, zero processes and no error at all. The same PDF has parsed to 60 figures on one run and none on another. Instruction-following on that one marker rule is what the model is chosen for; quality here is not cosmetic, it is the difference between the figure pipeline existing and silently not.
@@ -57,6 +58,56 @@ Two calls cannot move to Anthropic at all, whatever the billing: `google/gemini-
 Absence degrades, the same trade `anthropicByok` makes: no credential means Vercel pays rather than the call failing. **Partial** configuration is different — a key pair with no region is not a credential Bedrock can use, and it is indistinguishable from absence on the invoice — so `byokConfigWarning` names the missing variable and `warnIfByokMisconfigured` says it once per process, since the rerank runs on every query. Pinned offline by `pnpm verify:byok`.
 
 **And BYOK does not get a request past an empty gateway balance.** The gateway "requires a positive credit balance for all requests (including BYOK requests)" — its own words, measured as an HTTP 402 in ~36 ms on every call of a Schedule 3 run that never reached a provider. BYOK decides who pays for tokens, not whether the request is let through, so a drained wallet stops ingestion whatever credentials are attached.
+
+## What kind of document this is
+
+Retrieval cannot tell a rule from a report about that rule, because they are
+written in the same words. "Show me the rules" and "show me what was published
+about last quarter" return each other's documents, and no amount of top-k
+similarity separates them — the distinction is not in the text, it is a fact
+*about* the text.
+
+`classifyDocument` asks for it once per document, from the **Markdown rather
+than the PDF**: the parse is already banked by the time it runs, so classifying
+costs one small call against text that has been paid for, and the same call
+reaches a document ingested years ago through `POST /api/classifyDocuments`
+without opening a PDF, rendering a page or re-running the parse. Only the
+opening `CLASSIFY_CHARS` are shown, because the opening of a regulatory
+document is where it says what it is.
+
+**The vocabulary is closed, and that is the whole feature.** A free-form answer
+fragments into `Regulatory Guidance`, `Regulation/Guidance` and
+`Rules & Regulation`, and a filter for any of them returns part of the corpus
+with nothing raised — the failure `canonicalMetric` and `lib/aerDimensions.ts`
+each pay for one store over. So [lib/documentCategories.ts](../../lib/documentCategories.ts)
+names six categories and `canonicalCategory` is what every write goes through.
+It is checked in code after parsing rather than declared in the schema, for the
+reason the [workflow-steps rule](../rules/workflow-steps.md) states: a
+constraint a provider drops still rejects the response.
+
+Matching is **exact, never substring**. A substring test would read
+`Regulation & Rules and Compliance & Enforcement` as a confident answer to a
+question the model actually hedged — the `aer.gov.au.evil.com` argument from
+[lib/publishers.ts](../../lib/publishers.ts), one domain over — and a label
+naming two categories resolves to null for the reason `canonicalFuel` refuses
+`Residential and Small Business`.
+
+`category`/`category_raw` is the usual pair: an answer outside the vocabulary
+stores a null `category` with the raw string kept, because an unmapped value in
+the canonical column would masquerade as one a query could select on, while a
+null is a visible absence. The step **never throws** — a document this cannot
+classify is a document without a category, which is the state it was already in,
+and losing an ingestion over a label would be the worse trade. `recordUpload`
+writes it as an `UPDATE` after the row exists rather than widening the INSERTs,
+and swallows a missing column: the category is worth having and is never worth
+the row.
+
+**It is deliberately not in the vector metadata yet**, and the ordering matters.
+The only consumer would be a `search_docs` filter, and every document already
+indexed carries no category — a filter added now would silently drop the entire
+existing corpus, which is exactly the quietly-incomplete answer this repository
+refuses elsewhere. Classify, store, backfill, *then* filter. `pnpm
+verify:document-categories` pins the vocabulary offline.
 
 ## Embeddings
 
