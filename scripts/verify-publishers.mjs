@@ -79,6 +79,12 @@
  *      it says the figure spans every attempt. That last flag is the assertion
  *      this section exists for: an over-estimate read as the current attempt is
  *      exactly the input that would make a time-based guard act early.
+ *  11. **A step past the budget was killed, whatever the journal says.** Four
+ *      parses the platform had already stopped all reported `running` with an
+ *      elapsed figure past 800s, because a killed function does not get to
+ *      write that it stopped. `pastStepBudget` reads that, and reads it only
+ *      off an attempt-scoped figure — the point 10 over-estimate is the first
+ *      input that would have made it call a live attempt dead.
  */
 import {
   AUTO_INGEST_HOSTS,
@@ -98,6 +104,7 @@ import { MARKDOWN_MODEL, maxInlinePdfBytes } from "@/lib/models";
 import { MAX_UPLOAD_BYTES } from "@/lib/upload";
 import {
   attemptTiming,
+  STEP_BUDGET_MS,
   claimState,
   ingestionVerdict,
   markedPagesFor,
@@ -919,6 +926,71 @@ check(
     return bad.attemptStartedAt === null && bad.attemptElapsedMs === null;
   })(),
   "NaN compares false against every budget, which would refuse everything silently"
+);
+
+// ---------------------------------------------------------------------------
+// A step past the budget was killed, whatever the journal says
+// ---------------------------------------------------------------------------
+// Measured: four parses the runtime had already killed, every one still
+// reporting `status: "running"` with an elapsed figure well past 800s. A killed
+// function does not get to write that it stopped, so the row never learns. The
+// elapsed figure is the evidence, and the only reading of it that is safe is an
+// attempt-scoped one.
+
+console.log("\nA step past the step budget is reported as killed");
+
+const killed = attemptTiming(
+  {
+    status: "running",
+    attempt: 1,
+    startedAt: new Date(now - 864_804).toISOString(),
+    updatedAt: null,
+    retryAfter: null,
+  },
+  now
+);
+check(
+  "a first attempt running past the budget is called killed",
+  killed.pastStepBudget === true && killed.spansAttempts === false,
+  "864s on attempt 1 is this attempt's own clock, and nothing runs past 800s"
+);
+
+check(
+  "and a step inside the budget is not",
+  attemptTiming(
+    {
+      status: "running",
+      attempt: 1,
+      startedAt: new Date(now - 593_000).toISOString(),
+      updatedAt: null,
+      retryAfter: null,
+    },
+    now
+  ).pastStepBudget === false,
+  "the Transmission Efficiency Test parse took 593s and completed"
+);
+
+// The assertion this field exists for. `wedged` is attempt 2 with only the
+// step's own start, so its elapsed figure covers every attempt and over-states
+// the one in flight — a step on attempt 5 passed 800s during attempt 1 and may
+// have started attempt 5 a second ago. Reading that as grounds to call it dead
+// is the exact error `spansAttempts` was added to prevent.
+check(
+  "an elapsed figure that spans attempts never calls a step killed",
+  wedged.attemptElapsedMs >= STEP_BUDGET_MS && wedged.pastStepBudget === false,
+  "an over-estimate must not be read as evidence that this attempt is dead"
+);
+
+check(
+  "a step that reported its own end is not judged on the clock",
+  finished.pastStepBudget === false && first.pastStepBudget === false,
+  "a completed step has no elapsed figure, and a live first attempt is inside the budget"
+);
+
+check(
+  "the budget is the platform's, and is stated rather than assumed",
+  STEP_BUDGET_MS === 800_000,
+  "it is the step function's maxDuration, which INFERENCE_TIMEOUT_MS is sized against"
 );
 
 console.log(

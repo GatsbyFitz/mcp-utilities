@@ -52,6 +52,19 @@ Three timestamps on that record bear on the question and which of them is popula
 
 **The honest field is `spansAttempts`.** Where a retried step offers nothing but its own start, the elapsed figure covers every attempt and is an **over**-estimate of the current one, so it is reported as that rather than folded into the number. The direction is what makes it worth a field: a guard that acts on "this has run too long" reads an over-estimate as grounds to act, and would stop work that had barely started. `pnpm verify:publishers` pins all four cases and the two degenerate ones — no timestamps at all reports null rather than zero, and an unparseable one is ignored rather than propagated as `NaN`, which compares false against every budget and would silently refuse everything.
 
+**And a step past that budget is dead, which the journal never records.** The elapsed figure answered "how long", and the question underneath it was "is this still working". Measured on four parses the runtime had already killed, all reporting at once:
+
+```
+status: "running", attempt: 1, attemptElapsedMs:  864804
+status: "running", attempt: 1, attemptElapsedMs:  996412
+status: "running", attempt: 1, attemptElapsedMs: 1002157
+status: "running", attempt: 1, attemptElapsedMs: 1071802
+```
+
+Every one is past the 800-second step budget and every one still said `running`, because a step record is written by the step and a function killed at the wall clock does not get to write that it stopped. So "still working, wait" and "this died four minutes ago" arrived as the same response — the distinction this tool exists to draw. `pastStepBudget` draws it from the one fact that needs no journal entry: nothing runs past the budget, so an attempt that has is over.
+
+Two bounds keep it from being the guess it replaces. It is read **only off an attempt-scoped figure** — `spansAttempts` marks the case where the elapsed time covers every attempt, and a step on attempt 5 that passed 800s during attempt 1 may have started attempt 5 a second ago, so the over-estimate the paragraph above exists to flag is the first input that would have made this call a live attempt dead. And the claim is about the **attempt, not the run**: a killed step may well be retried, so the run can be perfectly alive, and saying otherwise would be the same over-reach pointing the other way. `STEP_BUDGET_MS` is written down rather than set — it is the step function's `maxDuration`, which lives in the Vercel project, the same kind of out-of-code setting as the `syd1` region, and `INFERENCE_TIMEOUT_MS` is already sized by fitting inside it.
+
 MCP prompts (user-triggered templates, distinct from model-invoked tools) mirror the tool pattern: each file under [app/mcp/prompts/](../../app/mcp/prompts/) exports a single `registerXPrompt(server)`, wired through `registerAllPrompts` in [app/mcp/prompts/index.ts](../../app/mcp/prompts/index.ts), called alongside `registerAllTools` in `route.ts`. In a client that surfaces MCP prompts as slash commands (e.g. Claude Code), they appear as `/mcp__<server>__<prompt-name>` — subject to the same session-start caching caveat as tools above.
 
 MCP resources follow the same shape again: each file under [app/mcp/resources/](../../app/mcp/resources/) exports a single `registerXResource(server)`, wired through `registerAllResources` in [app/mcp/resources/index.ts](../../app/mcp/resources/index.ts), called alongside the tools and prompts registration in `route.ts`.

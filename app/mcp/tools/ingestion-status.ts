@@ -23,6 +23,7 @@ import { readRunProgress } from "@/lib/runProgress";
 import {
   ingestionVerdict,
   markedPagesFor,
+  STEP_BUDGET_MS,
   type IngestRunProgress,
   type IngestStepProgress,
   type IngestionVerdict,
@@ -543,7 +544,8 @@ function render(
           (current.attemptElapsedMs !== null
             ? ` (${Math.round(current.attemptElapsedMs / 1000)}s ago)`
             : "") +
-          `\n  ${attemptClockNote(current)}`
+          `\n  ${attemptClockNote(current)}` +
+          (current.pastStepBudget ? `\n  ${killedNote(current)}` : "")
       );
     }
     if (run.error) lines.push(`  error: ${run.error.message}`);
@@ -588,6 +590,27 @@ function attemptClockNote(step: IngestStepProgress): string {
     default:
       return "The journal carries no usable timestamp for this attempt.";
   }
+}
+
+/**
+ * Said in the prose as well as in `structuredContent`, because the status this
+ * contradicts is in the prose too.
+ *
+ * The claim is deliberately about the attempt and not about the run. A step the
+ * platform killed is dead with certainty — nothing runs past the budget — but
+ * the runtime may still retry it, so the run itself may be perfectly alive.
+ * Calling the run dead here would be the same over-reach in the other
+ * direction, and the whole point is to stop this tool answering a question the
+ * evidence does not reach.
+ */
+function killedNote(step: IngestStepProgress): string {
+  const budget = Math.round(STEP_BUDGET_MS / 1000);
+  return (
+    `That is past the ${budget}-second step budget, so this attempt was killed and is ` +
+    `no longer running — the journal says "running" because a killed function does ` +
+    `not get to write that it stopped. The run either retries the step or is over; ` +
+    `do not read this as work still in progress.`
+  );
 }
 
 /** Plain words for the three exact kinds of evidence, for the text rendering. */
