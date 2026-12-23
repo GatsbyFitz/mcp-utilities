@@ -17,8 +17,10 @@ import {
 } from "@/lib/aerDefinitions";
 import {
   canonicalMetric,
+  collisionVerdict,
   periodBounds,
   SCHEDULE_SUBJECTS,
+  SEVERE_COLLISION_RATE,
   MAX_OBSERVATIONS_PER_INGEST,
   type AerObservationRow,
   type Schedule,
@@ -622,6 +624,10 @@ export async function extractAndStore(
   removed: number;
   /** Observations read but not stored, because another took their key. */
   overwritten: number;
+  /** `overwritten` as a share of what was read, e.g. 0.365. */
+  collisionRate: number;
+  /** That rate is above `SEVERE_COLLISION_RATE` — a structural failure. */
+  collisionsSevere: boolean;
   /** Sheets whose mapping was accepted but which yielded nothing. */
   emptySheets: string[];
   /** Sheets inference never produced a mapping for, by name. */
@@ -781,6 +787,8 @@ export async function extractAndStore(
     observations
   );
 
+  const collisionsSeen = collisionVerdict(written, overwritten);
+
   // Once per sheet, not once per observation. The previous shape put the whole
   // workbook's mappings on every row and filled the database; see
   // db/aer_sheet_mappings.sql.
@@ -791,6 +799,7 @@ export async function extractAndStore(
       `, ${removed} replaced, ${newMetrics.length} new metric(s), ${skipped.length} sheet(s) skipped` +
       `, ${definitions.length} definition(s), ${definitionsChanged.length} changed` +
       `, ${inference.inferenceFailed.length} sheet(s) lost to inference` +
+      `, ${overwritten} overwritten (${collisionsSeen.rateLabel})` +
       `, periods ${periodsWritten.join("/") || "none"}`
   );
 
@@ -817,11 +826,27 @@ export async function extractAndStore(
   // data did not survive. A mapping can send two columns to one observation
   // key, and Postgres resolves that by keeping the later one — so this is the
   // difference between what was read and what exists.
+  //
+  // The rate travels with the count because the count alone does not scale: a
+  // healthy release loses ~1-3.5% to known, named collisions while a workbook
+  // whose dimensions resolved to nothing loses a third, and in a log line the
+  // two are the same shape of sentence. Above the threshold the message says
+  // so in its own words, since that case is a wrong mapping to fix rather than
+  // a lossy sheet to tolerate.
   if (overwritten > 0) {
+    const scale =
+      `${overwritten} of ${collisionsSeen.attempted} observation(s) ` +
+      `(${collisionsSeen.rateLabel})`;
     console.warn(
-      `[parseSchedule] ${sourceFile}: ${overwritten} observation(s) overwrote another and are NOT ` +
-        `stored — two columns or two sheets map to one observation key. ` +
-        `First few: ${collisions.join("; ")}`
+      collisionsSeen.severe
+        ? `[parseSchedule] ${sourceFile}: ${scale} overwrote another and are NOT stored — ` +
+            `that is above ${(SEVERE_COLLISION_RATE * 100).toFixed(0)}% and does not look like ` +
+            `ordinary overlap: a dimension is probably resolving to nothing, so whole sheets ` +
+            `share one observation key. Check the first collisions against the workbook before ` +
+            `trusting this release. First few: ${collisions.join("; ")}`
+        : `[parseSchedule] ${sourceFile}: ${scale} overwrote another and are NOT ` +
+            `stored — two columns or two sheets map to one observation key. ` +
+            `First few: ${collisions.join("; ")}`
     );
   }
 
@@ -829,6 +854,8 @@ export async function extractAndStore(
     written,
     removed,
     overwritten,
+    collisionRate: collisionsSeen.rate,
+    collisionsSevere: collisionsSeen.severe,
     emptySheets,
     inferenceFailed: inference.inferenceFailed,
     newMetrics,

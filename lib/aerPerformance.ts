@@ -281,6 +281,49 @@ export function observationCollisions(
 
 const MAX_COLLISION_EXAMPLES = 5;
 
+/**
+ * A collision rate is a measurement, not an opinion, and it is the one number
+ * on an ingest that says data did not survive. The count alone does not scale:
+ * 740 collisions is 1.3% of a healthy Schedule 2 release and 33,212 is 36.5%
+ * of a broken one, and the two read identically in a log line.
+ *
+ * `SEVERE_COLLISION_RATE` sits above every healthy run measured here (1.3% on
+ * Schedule 2, 1.9% on Schedule 4, ~3.5% on Schedule 3, where a known
+ * cross-sheet metric-key clash accounts for it) and an order of magnitude
+ * below the broken ones (36.5% and 39.6% on the Q4 2025-26 Schedule 2 run
+ * whose fuel and customer-segment dimensions resolved to nothing).
+ *
+ * It only changes what is *said*. The step does not fail above it, because by
+ * the time this is known `replaceScheduleRows` has already deleted and
+ * rewritten the workbook's periods — refusing then would leave the slice
+ * emptier than the partly-good ingest does, and the previous release's rows
+ * are gone either way. The purpose is that a structural failure cannot read
+ * like an ordinary one in a log nobody scrolls back through.
+ */
+export const SEVERE_COLLISION_RATE = 0.1;
+
+export interface CollisionVerdict {
+  /** Observations read: what was stored plus what was overwritten. */
+  attempted: number;
+  /** Fraction of them that did not survive, 0 when nothing was read. */
+  rate: number;
+  /** Formatted for a log line, e.g. "36.5%". */
+  rateLabel: string;
+  /** Above `SEVERE_COLLISION_RATE` — says the mapping is wrong, not lossy. */
+  severe: boolean;
+}
+
+export function collisionVerdict(written: number, overwritten: number): CollisionVerdict {
+  const attempted = written + overwritten;
+  const rate = attempted === 0 ? 0 : overwritten / attempted;
+  return {
+    attempted,
+    rate,
+    rateLabel: `${(rate * 100).toFixed(1)}%`,
+    severe: rate > SEVERE_COLLISION_RATE,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Totals that do not double-count
 // ---------------------------------------------------------------------------
