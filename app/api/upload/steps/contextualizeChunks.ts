@@ -1,5 +1,5 @@
 import { generateText } from "ai";
-import { CONTEXT_MODEL, anthropicByok, isAnthropicModel } from "@/lib/models";
+import { CONTEXT_MODEL, gatewayByok, isAnthropicModel } from "@/lib/models";
 import { chunkText, extractTitle } from "@/lib/chunking";
 import { mapPool } from "@/lib/pool";
 
@@ -114,7 +114,7 @@ export async function contextualizeChunks(fileName: string, markdown: string): P
     try {
       const result = await generateText({
         model: CONTEXT_MODEL,
-        providerOptions: anthropicByok(CONTEXT_MODEL),
+        providerOptions: gatewayByok(CONTEXT_MODEL),
         messages: [
           {
             role: "user",

@@ -5,7 +5,7 @@ import { WeightingStrategy } from "@upstash/vector";
 import { vectorIndex } from "@/lib/vector";
 import { sparseVector } from "@/lib/sparse";
 import { EMBEDDING_MODEL, EMBEDDING_DIMENSIONS } from "@/lib/embedding";
-import { RERANK_MODEL } from "@/lib/models";
+import { RERANK_MODEL, gatewayByok, warnIfByokMisconfigured } from "@/lib/models";
 import {
   MAX_REFERENCE_RESULTS,
   MIN_REFERENCE_RELEVANCE,
@@ -139,11 +139,15 @@ export function registerFindReferenceTool(server: McpServer): void {
         // question. No capping as search_docs needs: a descriptor is bounded by
         // MAX_REFERENCE_SUMMARY, orders of magnitude under the rerank limit.
         // The same text that was embedded is the text that gets judged.
+        warnIfByokMisconfigured(RERANK_MODEL);
         const { ranking } = await rerank({
           model: RERANK_MODEL,
           query: question,
           documents: candidates.map((c) => descriptorText(c)),
           topN: Math.min(MAX_REFERENCE_RESULTS, candidates.length),
+          // The gateway serves this model from Bedrock, so an AWS credential
+          // pays for it. Empty when none is set, and the call is unchanged.
+          providerOptions: gatewayByok(RERANK_MODEL),
         });
 
         const ranked = ranking.map((r) => ({

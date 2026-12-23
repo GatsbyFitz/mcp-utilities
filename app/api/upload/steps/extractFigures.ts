@@ -1,5 +1,5 @@
 import { FatalError } from "workflow";
-import { FIGURE_BOX_MODEL } from "@/lib/models";
+import { FIGURE_BOX_MODEL, gatewayByok } from "@/lib/models";
 import { generateText, Output } from "ai";
 import * as z from "zod/v4";
 import { v4 as uuidv4 } from "uuid";
@@ -158,6 +158,12 @@ export async function extractFigures(
             ],
           },
         ],
+        // Empty today, and deliberately here anyway: this is the one model
+        // with no Bedrock endpoint, held on Gemini by its box convention
+        // rather than by billing (see FIGURE_BOX_MODEL). If it ever moves,
+        // the account that pays moves with it and this call site does not
+        // have to be found again.
+        providerOptions: gatewayByok(FIGURE_BOX_MODEL),
       });
 
       const found = (output.figures ?? []).slice(0, MAX_FIGURES_PER_PAGE);

@@ -8,7 +8,7 @@ import {
   type SheetLike,
   type SheetMapping,
 } from "@/lib/sheetMapping";
-import { SHEET_MAPPING_MODEL, anthropicByok, billsToAnthropic } from "@/lib/models";
+import { SHEET_MAPPING_MODEL, gatewayByok, billsToAnthropic } from "@/lib/models";
 import { mapPool } from "@/lib/pool";
 import {
   MAX_DEFINITION_CHARS,
@@ -415,7 +415,7 @@ export async function inferMappings(
     try {
       const { output } = await generateText({
         model: SHEET_MAPPING_MODEL,
-        providerOptions: anthropicByok(SHEET_MAPPING_MODEL),
+        providerOptions: gatewayByok(SHEET_MAPPING_MODEL),
         output: Output.object({ schema: MappingSchema }),
         messages: [{ role: "user", content: prompt(schedule, preview, known) }],
         // Bounds the call and every retry under it, so a hung request costs
@@ -555,7 +555,7 @@ export async function inferMappings(
 
   console.log(
     `[parseSchedule] ${mappings.length} data sheets, ${definitions.length} definitions captured` +
-      // Which way the billing went. `anthropicByok` degrades silently when
+      // Which way the billing went. `gatewayByok` degrades silently when
       // ANTHROPIC_API_KEY is absent — the call still runs, through the same
       // gateway, and Vercel credits pay for it — so without this line there is
       // nothing in a successful run that distinguishes the two. `createMarkdown`
