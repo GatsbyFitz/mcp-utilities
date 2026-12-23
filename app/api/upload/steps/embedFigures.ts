@@ -1,10 +1,9 @@
 import { embedMany } from "ai";
-import type { GoogleEmbeddingModelOptions } from "@ai-sdk/google";
 import { vectorIndex, escapeFilterValue } from "@/lib/vector";
 import { sparseVector } from "@/lib/sparse";
 import { documentCitationMeta } from "@/lib/documentMeta";
 import { extractTitle } from "@/lib/chunking";
-import { EMBEDDING_DIMENSIONS, multimodalEmbeddingModel } from "@/lib/embedding";
+import { embeddingOptions, multimodalEmbeddingModel } from "@/lib/embedding";
 import {
   FIGURE_KIND,
   MAX_FIGURES_PER_EMBED_REQUEST,
@@ -71,18 +70,15 @@ export async function embedFigures(
         // description-only embedding rather than to nothing. Same
         // `title: … | text: …` prefix convention as createEmbeddings.
         values: batch.map((f) => `title: ${title} | text: ${f.description}`),
-        providerOptions: {
-          google: {
-            outputDimensionality: EMBEDDING_DIMENSIONS,
-            taskType: "RETRIEVAL_DOCUMENT",
-            content: batch.map((f) => [
-              { text: `title: ${title} | figure: ${f.description}` },
-              { inlineData: { mimeType: "image/png", data: f.embedPngBase64 } },
-            ]),
-            // Types `content` at compile time — providerOptions is otherwise
-            // loose enough that a malformed shape would only fail in flight.
-          } satisfies GoogleEmbeddingModelOptions,
-        },
+        // `content` is still typed at compile time: embeddingOptions takes it
+        // as GoogleEmbeddingModelOptions minus the two keys it owns, so a
+        // malformed shape is a type error rather than a failure in flight.
+        providerOptions: embeddingOptions("RETRIEVAL_DOCUMENT", {
+          content: batch.map((f) => [
+            { text: `title: ${title} | figure: ${f.description}` },
+            { inlineData: { mimeType: "image/png", data: f.embedPngBase64 } },
+          ]),
+        }),
       });
 
       batch.forEach((figure, i) => embedded.push({ figure, vector: embeddings[i] }));

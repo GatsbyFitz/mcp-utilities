@@ -4,7 +4,7 @@ import { embed, rerank } from "ai";
 import { WeightingStrategy } from "@upstash/vector";
 import { vectorIndex } from "@/lib/vector";
 import { sparseVector } from "@/lib/sparse";
-import { EMBEDDING_MODEL, EMBEDDING_DIMENSIONS } from "@/lib/embedding";
+import { EMBEDDING_MODEL, embeddingOptions } from "@/lib/embedding";
 import { RERANK_MODEL, gatewayByok, warnIfByokMisconfigured } from "@/lib/models";
 import {
   MAX_REFERENCE_RESULTS,
@@ -82,9 +82,7 @@ export function registerFindReferenceTool(server: McpServer): void {
         const { embedding } = await embed({
           model: EMBEDDING_MODEL,
           value: `task: search result | query: ${question}`,
-          providerOptions: {
-            google: { outputDimensionality: EMBEDDING_DIMENSIONS, taskType: "RETRIEVAL_QUERY" },
-          },
+          providerOptions: embeddingOptions("RETRIEVAL_QUERY"),
         });
 
         const matches = await vectorIndex.query({

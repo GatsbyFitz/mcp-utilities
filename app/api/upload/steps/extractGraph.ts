@@ -4,7 +4,7 @@ import * as z from "zod/v4";
 import { writeGraph } from "@/lib/graph";
 import { chunkId, chunkText, extractTitle } from "@/lib/chunking";
 import { mapPool } from "@/lib/pool";
-import { EMBEDDING_MODEL, EMBEDDING_DIMENSIONS } from "@/lib/embedding";
+import { EMBEDDING_MODEL, embeddingOptions } from "@/lib/embedding";
 
 // ---------------------------------------------------------------------------
 // Step 4: Extract entities + relationships into the Neo4j knowledge graph
@@ -168,9 +168,14 @@ export async function extractGraph(fileName: string, markdown: string) {
       const type = entityTypes.get(name);
       return type ? `entity: ${name} | type: ${type}` : `entity: ${name}`;
     }),
-    providerOptions: {
-      google: { outputDimensionality: EMBEDDING_DIMENSIONS},
-    },
+    // Deliberately no task type, and deliberately visible: the comment above
+    // states the asymmetric convention and this call does not follow it — the
+    // entity names are written with the provider's default while search_graph
+    // reads them back as RETRIEVAL_QUERY. Changing it now would put newly
+    // ingested entities in a different space from every entity already in the
+    // `entity_names` index, which is a re-index rather than an edit. Recorded
+    // here so the next reader finds a decision instead of an omission.
+    providerOptions: embeddingOptions(null),
   });
 
   const entities = names.map((name, i) => ({

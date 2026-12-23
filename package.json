@@ -24,6 +24,7 @@
     "verify:context-caching": "node --experimental-strip-types --import ./scripts/register-alias.mjs scripts/verify-context-caching.mjs",
     "verify:ingest-secret": "node --experimental-strip-types --import ./scripts/register-alias.mjs scripts/verify-ingest-secret.mjs",
     "verify:document-kinds": "node --experimental-strip-types --import ./scripts/register-alias.mjs scripts/verify-document-kinds.mjs",
+    "verify:embedding-options": "node --experimental-strip-types --import ./scripts/register-alias.mjs scripts/verify-embedding-options.mjs",
     "verify:byok": "node --experimental-strip-types --import ./scripts/register-alias.mjs scripts/verify-byok.mjs",
     "verify:publishers": "node --experimental-strip-types --import ./scripts/register-alias.mjs scripts/verify-publishers.mjs"
   },
