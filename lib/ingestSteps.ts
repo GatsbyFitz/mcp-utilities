@@ -14,6 +14,7 @@ import { normalizeName } from "@/lib/upload";
 export const INGEST_STEPS = [
   { name: "createMarkdown", label: "Converting to Markdown" },
   { name: "uploadMarkdown", label: "Saving Markdown" },
+  { name: "classifyDocument", label: "Classifying" },
   { name: "contextualizeChunks", label: "Contextualising chunks" },
   { name: "createEmbeddings", label: "Embedding" },
   { name: "extractGraph", label: "Extracting graph" },
@@ -28,6 +29,7 @@ export const INGEST_STEPS = [
 // match the awaits in `resumeIngest`.
 export const RESUME_STEPS = [
   { name: "fetchMarkdown", label: "Loading saved Markdown" },
+  { name: "classifyDocument", label: "Classifying" },
   { name: "contextualizeChunks", label: "Contextualising chunks" },
   { name: "createEmbeddings", label: "Embedding" },
   { name: "extractGraph", label: "Extracting graph" },

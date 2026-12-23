@@ -4,6 +4,7 @@ import {
   isMissingSourceUrlColumn,
   MISSING_SOURCE_URL_MESSAGE,
 } from "@/lib/documentRequests";
+import { setDocumentCategory } from "@/lib/documentCategoriesStore";
 import { v4 as uuidv4 } from "uuid";
 
 // ---------------------------------------------------------------------------
@@ -45,7 +46,13 @@ export async function recordUpload(
   // Defaulted rather than required: a browser upload has no source URL, and a
   // run resumed from a journal written before this parameter existed replays
   // without it.
-  sourceUrl: string | null = null
+  sourceUrl: string | null = null,
+  // Additive, and defaulted for the same reason as sourceUrl: a journal written
+  // before these existed replays without them. Written by a separate UPDATE
+  // below rather than widened into the INSERTs — see setDocumentCategory for
+  // why, and for why a missing column costs the category and nothing else.
+  category: string | null = null,
+  categoryRaw: string | null = null
 ) {
   "use step";
 
@@ -90,6 +97,12 @@ export async function recordUpload(
         )
       `;
     }
+  }
+
+  // After the row exists, never before: the category is worth having and is
+  // never worth the row. It swallows a missing column by design.
+  if (category !== null || categoryRaw !== null) {
+    await setDocumentCategory(id, category, categoryRaw);
   }
 
   // The document has landed, so it is no longer an ingestion needing
