@@ -38,6 +38,23 @@
 // into "auto-ingest attempted and failed" on every AEMO request. Listing a
 // host is a claim that this deployment can reach it; make that claim only from
 // a measurement.
+//
+// **AEMC and the ACCC are absent for the same reason, measured the same way.**
+// Both answer 403 to this deployment on a path that does not exist. On its own
+// that proves nothing — a host is free to spell "missing" as 403 — so it was
+// read a second way: both also answer 403 *at the site root*, from a second
+// network. A live site refusing its own front page is a blanket block, not a
+// missing-file convention. Without that second reading a 403 on one made-up
+// path is not evidence in either direction, which is the trap the AEMO entry
+// above fell into once already from the other side.
+//
+// **DCCEEW is the same warning pointing the other way.** It is listed below on
+// a 404 measured from the deployment, and it does not connect at all from a
+// development sandbox. Had the sandbox been read as evidence, a publisher this
+// deployment can reach would have been refused on the strength of a network
+// that is not the one doing the fetching. Measure from the deployment, and
+// note that "a sandbox proves nothing" has a false-negative half as well as a
+// false-positive one.
 // ---------------------------------------------------------------------------
 
 export interface Publisher {
@@ -64,6 +81,24 @@ export const AUTO_INGEST_PUBLISHERS: readonly Publisher[] = [
   // re-checked by `fetchFollowingRedirects`, so following it costs nothing;
   // omitting it would refuse the form a person is most likely to paste.
   { host: "aer.gov.au", name: "Australian Energy Regulator" },
+  // Essential Services Commission (Victoria). Measured reachable from this
+  // deployment, apex included: 404 for a missing file, which is an origin
+  // answering.
+  //
+  // This one closes a gap the AER's own data structurally cannot. Victorian
+  // retail reports to the ESC rather than to the AER, which is exactly why
+  // Victoria is absent from every AER retail schedule and why "National" in
+  // `aer_performance` means the AER's own jurisdictions rather than the
+  // country — see the note on NATIONAL in
+  // .claude/conventions/data-stores.md. A question about Victorian retail has
+  // no answer anywhere in the AER corpus; it has one here.
+  { host: "www.esc.vic.gov.au", name: "Essential Services Commission (Victoria)" },
+  { host: "esc.vic.gov.au", name: "Essential Services Commission (Victoria)" },
+  // Department of Climate Change, Energy, the Environment and Water: energy
+  // policy, and the statutory reviews the AER's instruments are made under.
+  // Measured the same way, apex included.
+  { host: "www.dcceew.gov.au", name: "Department of Climate Change, Energy, the Environment and Water" },
+  { host: "dcceew.gov.au", name: "Department of Climate Change, Energy, the Environment and Water" },
 ];
 
 /** The permitted hosts, for naming them in a refusal. */
