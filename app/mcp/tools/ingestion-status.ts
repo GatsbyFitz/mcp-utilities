@@ -5,11 +5,13 @@ import {
   isMissingSourceUrlColumn,
   isMissingTable,
   matchIndexedDocuments,
+  matchStatusDocuments,
   MAX_TITLE_LENGTH,
   MISSING_SOURCE_URL_MESSAGE,
   MISSING_TABLE_MESSAGE,
   normalizeSourceUrl,
   normalizeTitle,
+  type DocumentMatchVia,
   type DocumentRequestStatus,
 } from "@/lib/documentRequests";
 import {
@@ -22,6 +24,7 @@ import {
   ingestionVerdict,
   markedPagesFor,
   type IngestRunProgress,
+  type IngestStepProgress,
   type IngestionVerdict,
 } from "@/lib/ingestSteps";
 import { normalizeName } from "@/lib/upload";
@@ -111,8 +114,29 @@ interface DocumentReport {
   blobUrl: string | null;
   /** Where the server fetched it, for an auto-ingest. Null for a browser upload. */
   sourceUrl: string | null;
+  /** Which exact evidence settled that this row is the document asked about. */
+  matchedOn: DocumentMatchVia;
   verdict: IngestionVerdict;
   because: string;
+}
+
+/**
+ * A document whose name merely resembles the query.
+ *
+ * Deliberately has no `verdict` and no `because`: those answer "did my
+ * document land", and this is not that document. See `matchStatusDocuments`
+ * for the sibling chapter that was reported as `complete` for a run still on
+ * its first step.
+ */
+interface SimilarDocument {
+  fileName: string;
+  chunks: number;
+  figures: number;
+  uploadedAt: string;
+  blobUrl: string | null;
+  /** Share of `resembles` accounted for by this name. Never a decision. */
+  coverage: number;
+  resembles: string;
 }
 
 const iso = (value: string | Date | null): string | null =>
@@ -225,38 +249,24 @@ export function registerIngestionStatusTool(server: McpServer) {
         //      survives a run the runtime has aged out; it matches nothing
         //      while db/uploads_source_url.sql is unapplied, which is the
         //      column's documented degraded state rather than a failure.
-        const names = uploads.map((row) => row.name);
+        //
+        // Only those three are exact, and only they are reported as the
+        // document. Token overlap still runs — it is what carries a query made
+        // by title, since the official title never equals the file name — but
+        // it lands in `possibleMatches` without a verdict. See
+        // `matchStatusDocuments` for the sibling chapter this tool called
+        // `complete` while the run asked about was on step 0 of 9.
         const wanted = [trimmed, ...requests.map((r) => r.title)];
-        const matched = new Set<string>();
-        for (const term of wanted) {
-          const exact = names.find((name) => normalizeName(name) === normalizeName(term));
-          if (exact) {
-            matched.add(exact);
-            continue;
-          }
-          for (const match of matchIndexedDocuments(term, names).slice(0, 3)) {
-            matched.add(match.name);
-          }
-        }
-        for (const run of runs) {
-          const named = run.outcome?.fileName;
-          if (!named) continue;
-          const exact = names.find((name) => normalizeName(name) === normalizeName(named));
-          if (exact) matched.add(exact);
-        }
-        const wantedUrls = new Set(
+        const { certain, similar } = matchStatusDocuments(
+          uploads.map((row) => ({ name: row.name, sourceUrl: row.source_url ?? null })),
+          wanted,
+          runs.map((run) => run.outcome?.fileName).filter((name): name is string => !!name),
           requests
             .map((r) => (r.source_url ? normalizeSourceUrl(r.source_url) : null))
             .filter((url): url is string => url !== null)
         );
-        if (wantedUrls.size > 0) {
-          for (const row of uploads) {
-            const indexed = row.source_url ? normalizeSourceUrl(row.source_url) : null;
-            if (indexed && wantedUrls.has(indexed)) matched.add(row.name);
-          }
-        }
 
-        const documents: DocumentReport[] = [...matched].map((name) => {
+        const documents: DocumentReport[] = certain.map(({ name, via }) => {
           const row = uploads.find((u) => u.name === name)!;
           const chunks = Number(row.chunks);
           const figures = counts?.figures.get(name) ?? 0;
@@ -283,14 +293,34 @@ export function registerIngestionStatusTool(server: McpServer) {
             uploadedAt: iso(row.uploaded_at)!,
             blobUrl: row.blob_url,
             sourceUrl: row.source_url ?? null,
+            matchedOn: via,
             verdict,
             because,
           };
         });
 
+        const possibleMatches: SimilarDocument[] = similar.map(({ name, coverage, resembles }) => {
+          const row = uploads.find((u) => u.name === name)!;
+          return {
+            fileName: name,
+            chunks: Number(row.chunks),
+            figures: counts?.figures.get(name) ?? 0,
+            uploadedAt: iso(row.uploaded_at)!,
+            blobUrl: row.blob_url,
+            coverage: Math.round(coverage * 100) / 100,
+            resembles,
+          };
+        });
+
         // Claimed but unfinished: a row here with no `uploads` row is an
         // ingestion that started and stopped, whether or not its run survives.
-        const inFlight = await findInFlight([...matched, ...wanted]);
+        // Looked up by run id as well as by name, because a run still in its
+        // first step has produced no name to look up — which is exactly the
+        // state the sibling-chapter row was filling in for.
+        const inFlight = await findInFlight(
+          [...certain.map((c) => c.name), ...wanted],
+          [...runIds]
+        );
 
         const reports: RequestReport[] = requests.map((row) => ({
           requestId: row.id,
@@ -308,6 +338,7 @@ export function registerIngestionStatusTool(server: McpServer) {
           requests: reports,
           runs,
           documents,
+          possibleMatches,
           inFlight,
         };
 
@@ -382,16 +413,18 @@ async function findRequests(query: string): Promise<RequestRow[]> {
  * deployment without it can still answer everything else.
  */
 async function findInFlight(
-  names: string[]
+  names: string[],
+  runIds: string[] = []
 ): Promise<{ fileName: string; runId: string | null; hasMarkdown: boolean; startedAt: string }[]> {
   const keys = [...new Set(names.map(normalizeName))].filter(Boolean);
-  if (keys.length === 0) return [];
+  const ids = [...new Set(runIds)].filter(Boolean);
+  if (keys.length === 0 && ids.length === 0) return [];
 
   try {
     const rows = (await sql`
       SELECT r.display_name, r.run_id, r.markdown_url, r.started_at
       FROM ingestion_runs r
-      WHERE r.name = ANY(${keys})
+      WHERE (r.name = ANY(${keys}) OR r.run_id = ANY(${ids}))
         AND NOT EXISTS (SELECT 1 FROM uploads u WHERE LOWER(TRIM(u.name)) = r.name)
       ORDER BY r.started_at DESC
     `) as {
@@ -429,12 +462,19 @@ function render(
     requests: RequestReport[];
     runs: IngestRunProgress[];
     documents: DocumentReport[];
+    possibleMatches: SimilarDocument[];
     inFlight: { fileName: string; runId: string | null; hasMarkdown: boolean; startedAt: string }[];
   }
 ): string {
   const lines: string[] = [];
 
-  if (data.documents.length === 0 && data.requests.length === 0 && data.runs.length === 0 && data.inFlight.length === 0) {
+  if (
+    data.documents.length === 0 &&
+    data.possibleMatches.length === 0 &&
+    data.requests.length === 0 &&
+    data.runs.length === 0 &&
+    data.inFlight.length === 0
+  ) {
     return (
       `Nothing matches "${query}". No request with that id or title, no run with that id, ` +
       "and no indexed document with that name. If request_document returned a request id, " +
@@ -446,9 +486,27 @@ function render(
     lines.push(
       `${doc.fileName} — ${doc.verdict}: ${doc.because}.`,
       `  ${doc.chunks} chunks, ${doc.figures} figures, ${doc.processes} processes, ingested ${doc.uploadedAt}` +
+        `\n  identified by ${matchedOnLabel(doc.matchedOn)}` +
         (doc.sourceUrl ? `\n  fetched from ${doc.sourceUrl}` : "") +
         (doc.blobUrl ? `\n  ${doc.blobUrl}` : "")
     );
+  }
+
+  // Stated as other documents, in those words, and never with a verdict. A
+  // caller polling for one chapter of a series will otherwise read the next
+  // chapter's chunk count as its own.
+  if (data.possibleMatches.length > 0) {
+    lines.push(
+      data.documents.length === 0
+        ? `No indexed document is "${query}". These are other documents whose names resemble it — not an answer about the one asked for, and quoting one of these file names exactly is how to ask about it:`
+        : "Other documents whose names resemble the query. These are not the document above and say nothing about it:"
+    );
+    for (const doc of data.possibleMatches) {
+      lines.push(
+        `  ${doc.fileName} — a different document, ${doc.chunks} chunks, ${doc.figures} figures, ` +
+          `ingested ${doc.uploadedAt} (${Math.round(doc.coverage * 100)}% of "${doc.resembles}" appears in its name)`
+      );
+    }
   }
 
   for (const req of data.requests) {
@@ -472,6 +530,22 @@ function render(
           (run.currentStepLabel ? `, now: ${run.currentStepLabel}` : "") +
           (run.failedStepLabel ? `, failed at: ${run.failedStepLabel}` : "");
     lines.push(head);
+    // The step in flight, or the one that stopped the run. Its attempt clock is
+    // the only thing in the response that says how long the work now happening
+    // has been happening — `startedAt` on the run is the whole run, and
+    // `startedAt` on the step does not move across a retry.
+    const current =
+      run.steps.find((step) => step.status === "running") ??
+      run.steps.find((step) => step.status === "failed");
+    if (current?.attemptStartedAt) {
+      lines.push(
+        `  ${current.label} — attempt ${current.attempt}, began ${current.attemptStartedAt}` +
+          (current.attemptElapsedMs !== null
+            ? ` (${Math.round(current.attemptElapsedMs / 1000)}s ago)`
+            : "") +
+          `\n  ${attemptClockNote(current)}`
+      );
+    }
     if (run.error) lines.push(`  error: ${run.error.message}`);
     if (run.resumable) {
       lines.push("  The Markdown was saved before it stopped, so it can be retried without re-parsing the PDF.");
@@ -487,4 +561,43 @@ function render(
   }
 
   return lines.join("\n");
+}
+
+/**
+ * What the attempt clock actually measures, in words.
+ *
+ * Said outright rather than left to be inferred, because the four cases differ
+ * in whether the number is this attempt or every attempt, and a reader acting
+ * on "it has been running 900 seconds" needs to know which. The over-estimate
+ * is named as one.
+ */
+function attemptClockNote(step: IngestStepProgress): string {
+  if (step.spansAttempts) {
+    return (
+      `That is the step's own start, which the runtime does not move when it retries, ` +
+      `so it covers all ${step.attempt} attempts and the current one has run for less.`
+    );
+  }
+  switch (step.attemptStartedFrom) {
+    case "retry":
+      return "That is when the runtime scheduled this attempt, so it is this attempt's own start.";
+    case "write":
+      return "That is the last write to the step record, which on a running step is this attempt's start.";
+    case "step":
+      return "This is the first attempt, so the step's start is this attempt's start.";
+    default:
+      return "The journal carries no usable timestamp for this attempt.";
+  }
+}
+
+/** Plain words for the three exact kinds of evidence, for the text rendering. */
+function matchedOnLabel(via: DocumentMatchVia): string {
+  switch (via) {
+    case "url":
+      return "the source URL it was fetched from, which names this exact file";
+    case "run":
+      return "the ingestion run, which reported this file name on completion";
+    case "name":
+      return "its indexed file name, which the query gave exactly";
+  }
 }

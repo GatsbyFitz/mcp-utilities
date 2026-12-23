@@ -62,6 +62,23 @@
  *      `matchPendingRequest` are pure for the usual reason, and the ordering
  *      assertion is the one that matters: the exact check must answer before
  *      the fuzzy one, which is the bug underneath the first measurement.
+ *   9. **The same matcher reached `ingestion_status`, and there it is worse.**
+ *      Asked about one chapter of a series by run id, the tool returned the
+ *      *next* chapter's row — 46 chunks, 23 figures, `verdict: "complete"` —
+ *      for a run still on step 0 of 9. A caller reads that and stops. So
+ *      `matchStatusDocuments` separates the three exact kinds of evidence from
+ *      token overlap, and this section pins that a sibling never reaches
+ *      `certain` while every exact route still does, including when the
+ *      sibling scores higher than the real match.
+ *  10. **"How long has this been running" is not a field.** A wedged parse
+ *      reported `attempt: 2` with `startedAt` still at the original start, so
+ *      the step record's own timestamp measures the whole step and not the try
+ *      in flight. `attemptTiming` takes the latest usable lower bound from the
+ *      three timestamps the journal does carry and says which one it used —
+ *      and where the answer can only be the step's own start on a retried step,
+ *      it says the figure spans every attempt. That last flag is the assertion
+ *      this section exists for: an over-estimate read as the current attempt is
+ *      exactly the input that would make a time-based guard act early.
  */
 import {
   AUTO_INGEST_HOSTS,
@@ -73,12 +90,18 @@ import {
   indexedDocumentDecision,
   matchIngestedUrl,
   matchPendingRequest,
+  matchStatusDocuments,
   normalizeSourceUrl,
   pendingDuplicateAction,
 } from "@/lib/documentRequests";
 import { MARKDOWN_MODEL, maxInlinePdfBytes } from "@/lib/models";
 import { MAX_UPLOAD_BYTES } from "@/lib/upload";
-import { claimState, ingestionVerdict, markedPagesFor } from "@/lib/ingestSteps";
+import {
+  attemptTiming,
+  claimState,
+  ingestionVerdict,
+  markedPagesFor,
+} from "@/lib/ingestSteps";
 import {
   DocumentFetchError,
   describeFetchFailure,
@@ -645,6 +668,258 @@ check(
   "the queued row's title differs, and nothing else was offered to compare"
 );
 
+
+// ---------------------------------------------------------------------------
+console.log("\nA sibling chapter is not the document you asked about");
+// ---------------------------------------------------------------------------
+// Measured on the deployed tool: queried by Chapter 3's run id while that run
+// was on step 0 of 9, `documents` held Chapter 6's row with `verdict:
+// "complete"` and `because: "46 chunks and 23 figures are indexed"`.
+//
+// One correction to the report this was written from, which does not change
+// the conclusion: it put the overlap at 5 of 8 tokens (0.63). `titleTokens`
+// strips the year and the single-digit chapter number, so the real figure is
+// 4 of 6 — 0.67, further over the threshold, not nearer it. The tokens that
+// separate the two chapters are `electricity` and `networks`, and neither is
+// in the sibling's name.
+const ch3 = "State of the energy market 2025 - Chapter 3 - Electricity networks";
+const ch3File = `${ch3}.pdf`;
+const ch6File =
+  "State of the energy market 2025 - Chapter 6 - Retail energy markets and energy consumers.pdf";
+
+// The state at the moment of the measurement: Chapter 6 is indexed, Chapter 3
+// is still parsing and has no `uploads` row at all.
+const midParse = matchStatusDocuments([{ name: ch6File, sourceUrl: null }], [ch3], [], []);
+check(
+  "a sibling chapter never counts as the document asked about",
+  midParse.certain.length === 0,
+  "nothing exact pointed at it, so there is nothing to report a verdict on"
+);
+check(
+  "it is still named, as something else",
+  midParse.similar.length === 1 &&
+    midParse.similar[0].name === ch6File &&
+    midParse.similar[0].resembles === ch3,
+  "the file name is the string a caller would re-query exactly"
+);
+check(
+  "and the overlap that caused it is over the threshold, as measured",
+  midParse.similar[0].coverage > 0.6,
+  `coverage ${midParse.similar[0].coverage.toFixed(2)} — raising the threshold is not the fix`
+);
+
+// Each exact route on its own, since any one of them settles it.
+const indexedRows = [
+  { name: ch6File, sourceUrl: null },
+  { name: ch3File, sourceUrl: "https://www.aer.gov.au/system/files/ch3.pdf" },
+];
+const byRun = matchStatusDocuments(indexedRows, [ch3], [ch3File], []);
+check(
+  "the run's own file name identifies the document",
+  byRun.certain.length === 1 && byRun.certain[0].name === ch3File && byRun.certain[0].via === "run"
+);
+const byUrl = matchStatusDocuments(
+  indexedRows,
+  ["nothing like it"],
+  [],
+  ["www.aer.gov.au/system/files/ch3.pdf"]
+);
+check(
+  "so does the source URL, with no title or run to go on",
+  byUrl.certain.length === 1 && byUrl.certain[0].name === ch3File && byUrl.certain[0].via === "url"
+);
+const byName = matchStatusDocuments(indexedRows, [ch3File], [], []);
+check(
+  "so does the file name quoted exactly",
+  byName.certain.some((c) => c.name === ch3File && c.via === "name")
+);
+
+// The load-bearing one: the sibling scores higher than nothing and the real
+// document is reached only by the run, so a matcher that merged the two lists
+// would put the sibling beside it under a verdict again.
+const both = matchStatusDocuments(indexedRows, [ch3], [ch3File], []);
+check(
+  "an exact match and a near match do not end up in the same list",
+  both.certain.length === 1 &&
+    both.certain[0].name === ch3File &&
+    both.similar.length === 1 &&
+    both.similar[0].name === ch6File,
+  "the near match is reported, and reported as a different document"
+);
+check(
+  "a document identified exactly is never also listed as a near match",
+  !both.similar.some((s) => both.certain.some((c) => c.name === s.name)),
+  "its own title covers itself completely, so it would otherwise appear twice"
+);
+
+// Precedence only decides which evidence is *reported*; all three are exact.
+const viaAll = matchStatusDocuments(
+  [{ name: ch3File, sourceUrl: "https://www.aer.gov.au/system/files/ch3.pdf" }],
+  [ch3File],
+  [ch3File],
+  ["www.aer.gov.au/system/files/ch3.pdf"]
+);
+check(
+  "with all three available the URL is the one reported",
+  viaAll.certain.length === 1 && viaAll.certain[0].via === "url",
+  "it names the exact file; the other two agree with it here"
+);
+
+check(
+  "nothing indexed means nothing claimed either way",
+  matchStatusDocuments([], [ch3], [ch3File], ["www.aer.gov.au/x.pdf"]).certain.length === 0 &&
+    matchStatusDocuments([], [ch3], [], []).similar.length === 0
+);
+
+// ---------------------------------------------------------------------------
+// 10. How long has the *current* attempt been running
+// ---------------------------------------------------------------------------
+console.log("\nThe attempt clock says which clock it is");
+
+// Fixed "now" so elapsed figures are arithmetic rather than wall time.
+// 800_000 ms after the wedged parse's own startedAt below: the runtime killed
+// that step at exactly its budget, which is the arithmetic worth pinning.
+const now = Date.parse("2026-12-16T23:11:12.779Z");
+const at = (iso) => Date.parse(iso);
+
+// The measured wedge: createMarkdown on attempt 2, with the step's own start
+// still reading the moment attempt 1 began. 800s is the step budget.
+const wedged = attemptTiming(
+  {
+    status: "running",
+    attempt: 2,
+    startedAt: "2026-12-16T22:57:52.779Z",
+    updatedAt: null,
+    retryAfter: null,
+  },
+  now
+);
+check(
+  "with nothing but the step's own start, a retried step says so",
+  wedged.attemptStartedFrom === "step" && wedged.spansAttempts === true,
+  "attempt 2 and startedAt unmoved is the whole step, not this attempt"
+);
+check(
+  "and the elapsed figure it gives is the step's, which is the longer one",
+  wedged.attemptElapsedMs === 800_000,
+  "the whole step against a 12s attempt: over-estimating is how a guard acts early"
+);
+
+// The same step with the retry the runtime scheduled recorded against it.
+const retried = attemptTiming(
+  {
+    status: "running",
+    attempt: 2,
+    startedAt: "2026-12-16T22:57:52.779Z",
+    updatedAt: null,
+    retryAfter: "2026-12-16T23:11:00.000Z",
+  },
+  now
+);
+check(
+  "a recorded retry is this attempt's own start and is reported as such",
+  retried.attemptStartedFrom === "retry" && retried.spansAttempts === false,
+  "it is the later lower bound, and it is attempt-scoped"
+);
+check(
+  "so the elapsed figure drops to the current attempt",
+  retried.attemptElapsedMs === now - at("2026-12-16T23:11:00.000Z") &&
+    retried.attemptElapsedMs < 13_000,
+  "13s into attempt 2, against 800s since the step began"
+);
+
+// A running step whose last write is the one that started this attempt.
+const written = attemptTiming(
+  {
+    status: "running",
+    attempt: 3,
+    startedAt: "2026-12-16T22:00:00.000Z",
+    updatedAt: "2026-12-16T23:10:12.000Z",
+    retryAfter: "2026-12-16T23:05:00.000Z",
+  },
+  now
+);
+check(
+  "the latest usable bound wins, whichever field it is on",
+  written.attemptStartedFrom === "write" &&
+    written.attemptElapsedMs === now - at("2026-12-16T23:10:12.000Z"),
+  "the write that started the attempt is later than the retry that scheduled it"
+);
+
+// The same record once the step has finished. `updatedAt` is then the finish,
+// so consulting it would report the attempt as starting when it ended.
+const finished = attemptTiming(
+  {
+    status: "completed",
+    attempt: 3,
+    startedAt: "2026-12-16T22:00:00.000Z",
+    updatedAt: "2026-12-16T23:10:12.000Z",
+    retryAfter: "2026-12-16T23:05:00.000Z",
+  },
+  now
+);
+check(
+  "a finished step never takes its start from the write that finished it",
+  finished.attemptStartedFrom === "retry" &&
+    finished.attemptStartedAt === "2026-12-16T23:05:00.000Z",
+  "updatedAt on a completed step is the completion"
+);
+check(
+  "and a step that is not running reports no elapsed time at all",
+  finished.attemptElapsedMs === null,
+  "elapsed means elapsed so far; a finished step has a completedAt instead"
+);
+
+// First attempt: a retryAfter on it is the retry that has not happened.
+const first = attemptTiming(
+  {
+    status: "running",
+    attempt: 1,
+    startedAt: "2026-12-16T23:10:00.000Z",
+    updatedAt: null,
+    retryAfter: "2026-12-16T23:20:00.000Z",
+  },
+  now
+);
+check(
+  "on the first attempt the step's start is the attempt's start",
+  first.attemptStartedFrom === "step" && first.spansAttempts === false,
+  "nothing is being over-estimated when there has only been one try"
+);
+check(
+  "and a scheduled retry in the future is never read as a start",
+  first.attemptElapsedMs === now - at("2026-12-16T23:10:00.000Z"),
+  "reading it would have put the attempt's start 9 minutes from now"
+);
+
+check(
+  "a step with no timestamps reports null rather than zero",
+  (() => {
+    const none = attemptTiming(
+      { status: "pending", attempt: 1, startedAt: null, updatedAt: null, retryAfter: null },
+      now
+    );
+    return (
+      none.attemptStartedAt === null &&
+      none.attemptStartedFrom === null &&
+      none.attemptElapsedMs === null &&
+      none.spansAttempts === false
+    );
+  })(),
+  "zero elapsed would read as a step that has only just begun"
+);
+
+check(
+  "an unparseable timestamp is ignored, not propagated as NaN",
+  (() => {
+    const bad = attemptTiming(
+      { status: "running", attempt: 2, startedAt: "not a date", updatedAt: null, retryAfter: null },
+      now
+    );
+    return bad.attemptStartedAt === null && bad.attemptElapsedMs === null;
+  })(),
+  "NaN compares false against every budget, which would refuse everything silently"
+);
 
 console.log(
   failed
