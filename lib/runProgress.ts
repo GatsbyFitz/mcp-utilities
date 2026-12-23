@@ -246,6 +246,7 @@ function unknownRun(runId: string): IngestRunProgress {
       attemptStartedFrom: null,
       attemptElapsedMs: null,
       spansAttempts: false,
+      pastStepBudget: false,
     })),
     completedCount: 0,
     totalCount: INGEST_STEPS.length,

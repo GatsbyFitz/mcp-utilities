@@ -238,6 +238,12 @@ export interface IngestStepProgress {
    * that has been retried, so the elapsed figure covers every attempt.
    */
   spansAttempts: boolean;
+  /**
+   * True when this attempt has run longer than the platform allows a step to
+   * run, so it has been killed and the `running` status is stale. Never set off
+   * an elapsed figure that spans attempts. See `STEP_BUDGET_MS`.
+   */
+  pastStepBudget: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -272,6 +278,40 @@ export interface IngestStepProgress {
 // attempt, and it is an **over**-estimate. A guard that cancels work for
 // running too long must not read an over-estimate as grounds to act, so the
 // field is reported rather than folded into the number.
+//
+// And the journal does not record the end of an attempt the platform killed.
+// Measured on four parses the runtime had already killed, all reporting at once:
+//
+//   status: "running", attempt: 1, attemptElapsedMs:  864804
+//   status: "running", attempt: 1, attemptElapsedMs:  996412
+//   status: "running", attempt: 1, attemptElapsedMs: 1002157
+//   status: "running", attempt: 1, attemptElapsedMs: 1071802
+//
+// Every one is past the step budget, so every one was dead, and every one still
+// said `running`. A step record is written by the step, and a function killed at
+// the wall clock does not get to write that it stopped — so the figure is wall
+// clock since the last write, and the row never learns. That makes "still
+// working, wait" and "this died four minutes ago" the same response, which is
+// the one distinction this tool exists to draw. `pastStepBudget` draws it from
+// the one fact that needs no journal entry: nothing runs past the budget.
+
+/**
+ * How long a workflow step may run before the platform kills it.
+ *
+ * This number is not set here. It is the step function's `maxDuration`, which
+ * lives in the Vercel project rather than in this repository — the same kind of
+ * setting as the `syd1` region that `app/mcp/route.ts` carries a comment about,
+ * and for the same reason: a step killed at the wall clock otherwise reads as a
+ * parser that hung. It is written down because two things already depend on it.
+ * `INFERENCE_TIMEOUT_MS` is sized by the arithmetic `ceil(sheets / 5) x 75s`
+ * fitting inside it, and the api-routes rule forbids a glob in `vercel.json`
+ * precisely so the generated step routes keep it.
+ *
+ * What it is used for here is narrower than enforcing anything: a step whose
+ * *own attempt* has been running longer than this was killed, whatever the
+ * journal still says, because nothing is allowed to run past it.
+ */
+export const STEP_BUDGET_MS = 800_000;
 
 /** Where an attempt's start time came from, and therefore what it measures. */
 export type AttemptClock = "step" | "retry" | "write";
@@ -281,6 +321,7 @@ export interface AttemptTiming {
   attemptStartedFrom: AttemptClock | null;
   attemptElapsedMs: number | null;
   spansAttempts: boolean;
+  pastStepBudget: boolean;
 }
 
 export function attemptTiming(
@@ -318,14 +359,28 @@ export function attemptTiming(
       attemptStartedFrom: null,
       attemptElapsedMs: null,
       spansAttempts: false,
+      pastStepBudget: false,
     };
   }
+
+  const attemptElapsedMs = step.status === "running" ? now - best.ms : null;
+  const spansAttempts = step.attempt > 1 && best.from === "step";
 
   return {
     attemptStartedAt: new Date(best.ms).toISOString(),
     attemptStartedFrom: best.from,
-    attemptElapsedMs: step.status === "running" ? now - best.ms : null,
-    spansAttempts: step.attempt > 1 && best.from === "step",
+    attemptElapsedMs,
+    spansAttempts,
+    // Only ever claimed off an attempt-scoped figure. `spansAttempts` marks the
+    // case where the elapsed time covers every attempt and so over-states the
+    // one in flight, and that is exactly the reading that would call a live
+    // attempt dead: a step on attempt 5 passed 800s during attempt 1. The
+    // over-estimate is why that field exists; this is the first thing that
+    // would have been wrong without it.
+    pastStepBudget:
+      attemptElapsedMs !== null &&
+      !spansAttempts &&
+      attemptElapsedMs > STEP_BUDGET_MS,
   };
 }
 
