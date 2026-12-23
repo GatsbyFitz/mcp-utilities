@@ -6,7 +6,7 @@ import { baseURL } from "@/baseUrl";
 import { vectorIndex, escapeFilterValue } from "@/lib/vector";
 import { FIGURE_KIND } from "@/lib/figures";
 import { PROCESS_KIND } from "@/lib/processes";
-import { EMBEDDING_MODEL, EMBEDDING_DIMENSIONS } from "@/lib/embedding";
+import { EMBEDDING_MODEL, embeddingOptions } from "@/lib/embedding";
 import {
   toCitation,
   citationLabel,
@@ -241,9 +241,7 @@ async function findProcessDiagrams(
   const { embedding } = await embed({
     model: EMBEDDING_MODEL,
     value: `task: search result | query: ${query}`,
-    providerOptions: {
-      google: { outputDimensionality: EMBEDDING_DIMENSIONS, taskType: "RETRIEVAL_QUERY" },
-    },
+    providerOptions: embeddingOptions("RETRIEVAL_QUERY"),
   });
 
   const filter = [
@@ -314,9 +312,7 @@ async function findProcesses(
   const { embedding } = await embed({
     model: EMBEDDING_MODEL,
     value: `task: search result | query: ${query}`,
-    providerOptions: {
-      google: { outputDimensionality: EMBEDDING_DIMENSIONS, taskType: "RETRIEVAL_QUERY" },
-    },
+    providerOptions: embeddingOptions("RETRIEVAL_QUERY"),
   });
 
   const filter = [

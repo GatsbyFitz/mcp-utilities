@@ -3,7 +3,7 @@ import { getToken } from "next-auth/jwt";
 import { Client, isFullPage } from "@notionhq/client";
 import { embedMany } from "ai";
 import { vectorIndex, escapeFilterValue } from "@/lib/vector";
-import { EMBEDDING_MODEL, EMBEDDING_DIMENSIONS } from "@/lib/embedding";
+import { EMBEDDING_MODEL, embeddingOptions } from "@/lib/embedding";
 import { sparseVector } from "@/lib/sparse";
 import { replaceDocumentGraph } from "../upload/steps/extractGraph";
 import {
@@ -171,9 +171,7 @@ async function embedActions(actions: ComplianceAction[]): Promise<number[][]> {
   const { embeddings } = await embedMany({
     model: EMBEDDING_MODEL,
     values: actions.map((action) => `title: ${COMPLIANCE_SOURCE_DOC} | text: ${embeddableText(action)}`),
-    providerOptions: {
-      google: { outputDimensionality: EMBEDDING_DIMENSIONS, taskType: "RETRIEVAL_DOCUMENT" },
-    },
+    providerOptions: embeddingOptions("RETRIEVAL_DOCUMENT"),
   });
 
   return embeddings;
@@ -318,7 +316,14 @@ async function embedEntities(
   const { embeddings } = await embedMany({
     model: EMBEDDING_MODEL,
     values: names.map((name) => `entity: ${name} | type: ${entityTypes.get(name)}`),
-    providerOptions: { google: { outputDimensionality: EMBEDDING_DIMENSIONS } },
+    // Deliberately no task type, and deliberately visible: the comment above
+    // states the asymmetric convention and this call does not follow it — the
+    // entity names are written with the provider's default while search_graph
+    // reads them back as RETRIEVAL_QUERY. Changing it now would put newly
+    // ingested entities in a different space from every entity already in the
+    // `entity_names` index, which is a re-index rather than an edit. Recorded
+    // here so the next reader finds a decision instead of an omission.
+    providerOptions: embeddingOptions(null),
   });
 
   return embeddings;

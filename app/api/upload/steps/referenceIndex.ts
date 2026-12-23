@@ -1,7 +1,7 @@
 import { embed } from "ai";
 import { vectorIndex } from "@/lib/vector";
 import { sparseVector } from "@/lib/sparse";
-import { EMBEDDING_MODEL, EMBEDDING_DIMENSIONS } from "@/lib/embedding";
+import { EMBEDDING_MODEL, embeddingOptions } from "@/lib/embedding";
 import { REFERENCE_KIND, descriptorText, referenceId } from "@/lib/references";
 import { markReferenceIndexed, upsertReference } from "@/lib/referenceStore";
 
@@ -50,9 +50,7 @@ export async function embedReferenceDescriptor(input: ReferenceInput): Promise<n
   const { embedding } = await embed({
     model: EMBEDDING_MODEL,
     value: `title: ${input.title} | text: ${descriptorText(input)}`,
-    providerOptions: {
-      google: { outputDimensionality: EMBEDDING_DIMENSIONS, taskType: "RETRIEVAL_DOCUMENT" },
-    },
+    providerOptions: embeddingOptions("RETRIEVAL_DOCUMENT"),
   });
   return embedding;
 }

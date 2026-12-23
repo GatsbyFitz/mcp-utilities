@@ -6,7 +6,7 @@ import { vectorIndex, escapeFilterValue } from "@/lib/vector";
 import { sparseVector } from "@/lib/sparse";
 import { extractTitle } from "@/lib/chunking";
 import { documentCitationMeta } from "@/lib/documentMeta";
-import { EMBEDDING_MODEL, EMBEDDING_DIMENSIONS } from "@/lib/embedding";
+import { EMBEDDING_MODEL, embeddingOptions } from "@/lib/embedding";
 import { checkMermaid, nodeLabels } from "@/lib/mermaidCheck";
 import {
   PROCESS_KIND,
@@ -239,9 +239,7 @@ export async function extractProcesses(
   const { embeddings } = await embedMany({
     model: EMBEDDING_MODEL,
     values: texts.map((text) => `title: ${title} | text: ${text}`),
-    providerOptions: {
-      google: { outputDimensionality: EMBEDDING_DIMENSIONS, taskType: "RETRIEVAL_DOCUMENT" },
-    },
+    providerOptions: embeddingOptions("RETRIEVAL_DOCUMENT"),
   });
 
   await vectorIndex.upsert(

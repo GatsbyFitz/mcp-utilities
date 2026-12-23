@@ -4,7 +4,7 @@ import { embed } from "ai";
 import { vectorIndex } from "@/lib/vector";
 import { withSession } from "@/lib/graph";
 import { toCitation, citationLine, sourceList, type ChunkMetadata } from "@/lib/citations";
-import { EMBEDDING_MODEL, EMBEDDING_DIMENSIONS } from "@/lib/embedding";
+import { EMBEDDING_MODEL, embeddingOptions } from "@/lib/embedding";
 
 interface RelationRow {
   source: string;
@@ -49,9 +49,7 @@ export function registerSearchGraphTool(server: McpServer): void {
         const { embedding } = await embed({
           model: EMBEDDING_MODEL,
           value: `task: search result | query: ${query}`,
-          providerOptions: {
-            google: { outputDimensionality: EMBEDDING_DIMENSIONS, taskType: "RETRIEVAL_QUERY" },
-          },
+          providerOptions: embeddingOptions("RETRIEVAL_QUERY"),
         });
 
         // Neo4j can't parameterize variable-length bounds (*1..$n), so the

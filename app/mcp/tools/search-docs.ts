@@ -7,7 +7,7 @@ import type { ChunkMetadata } from "@/lib/citations";
 import { toCitation, citationLine, figureLine, sourceList } from "@/lib/citations";
 import { fetchFigureImages } from "@/lib/figureImages";
 import { sparseVector } from "@/lib/sparse";
-import { EMBEDDING_MODEL, EMBEDDING_DIMENSIONS } from "@/lib/embedding";
+import { EMBEDDING_MODEL, embeddingOptions } from "@/lib/embedding";
 import { RERANK_MODEL, gatewayByok, warnIfByokMisconfigured } from "@/lib/models";
 
 
@@ -83,7 +83,7 @@ export function registerSearchDocsTool(server: McpServer): void {
         const { embedding } = await embed({
           model: EMBEDDING_MODEL,
           value: `task: search result | query: ${query}`,
-          providerOptions: { google: { outputDimensionality: EMBEDDING_DIMENSIONS, taskType: "RETRIEVAL_QUERY" } },
+          providerOptions: embeddingOptions("RETRIEVAL_QUERY"),
         });
 
         const matches = await vectorIndex.query({
