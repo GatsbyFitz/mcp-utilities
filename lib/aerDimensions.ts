@@ -432,13 +432,6 @@ export function canonicalCustomerType(raw: string | null): CustomerType | null {
   return lookupWithinLabel(flat, CUSTOMER_TYPE_NAMES);
 }
 
-/** A retailer name seen in a workbook but not yet mapped to a known brand. */
-export interface UnmappedDimension {
-  kind: "jurisdiction" | "fuel";
-  raw: string;
-  /** Where it was seen, so it is traceable. */
-  sheetName: string;
-}
 
 /**
  * The dimensions of one row, canonical and raw together.

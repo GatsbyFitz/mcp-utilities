@@ -26,8 +26,10 @@ import {
 import {
   canonicalMetric,
   isAnnualPeriodLabel,
+  collisionVerdict,
   observationCollisions,
   observationKey,
+  SEVERE_COLLISION_RATE,
   periodBounds,
   scopeTotals,
 } from "@/lib/aerPerformance";
@@ -1397,6 +1399,50 @@ console.log("A fuel and segment the mapping did not relay:");
     JSON.stringify(unknown.map((r) => r.fuelRaw)));
   check("and is not stored as a canonical fuel",
     unknown.every((r) => r.fuel === null), JSON.stringify(unknown.map((r) => r.fuel)));
+}
+
+
+// ---------------------------------------------------------------------------
+// The collision rate, which is what tells a lossy release from a broken one
+// ---------------------------------------------------------------------------
+// The count alone does not scale. Pinned against the runs actually measured on
+// these workbooks: 1.3% / 1.9% / ~3.5% on healthy releases of Schedules 2, 4
+// and 3, against 36.5% on the Q4 2025-26 Schedule 2 run whose fuel and
+// customer segment both resolved to nothing. A threshold that called any of
+// the first three severe would cry wolf every quarter; one that let the fourth
+// pass would have said nothing on the release that lost a third of itself.
+{
+  console.log("\nhow much did not survive, as a share");
+
+  const healthy = collisionVerdict(57046, 740);
+  check("a 740-of-57,786 release is 1.3% and not severe",
+    healthy.rateLabel === "1.3%" && healthy.severe === false,
+    JSON.stringify(healthy));
+
+  const schedule3 = collisionVerdict(72733 - 2720, 2720);
+  check("Schedule 3's known cross-sheet clash is ~3.9% and not severe",
+    schedule3.severe === false, JSON.stringify(schedule3));
+
+  const broken = collisionVerdict(90968 - 33212, 33212);
+  check("the dimensionless Schedule 2 run is 36.5% and IS severe",
+    broken.rateLabel === "36.5%" && broken.severe === true,
+    JSON.stringify(broken));
+
+  // A failed run writes nothing, and 0/0 must not read as a total loss.
+  const nothing = collisionVerdict(0, 0);
+  check("a run that wrote nothing is 0% and not severe",
+    nothing.attempted === 0 && nothing.rate === 0 && nothing.severe === false,
+    JSON.stringify(nothing));
+
+  check("the threshold is strictly above, so a run exactly at it is not severe",
+    collisionVerdict(90, 10).severe === false && SEVERE_COLLISION_RATE === 0.1,
+    JSON.stringify(collisionVerdict(90, 10)));
+
+  // The denominator is what was *read*, not what survived — counting against
+  // the stored rows would make a worse run look better than a bad one.
+  check("the denominator is written + overwritten",
+    collisionVerdict(50, 50).rateLabel === "50.0%",
+    JSON.stringify(collisionVerdict(50, 50)));
 }
 
 
